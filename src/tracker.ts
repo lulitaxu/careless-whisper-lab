@@ -331,7 +331,6 @@ export class WhatsAppTracker {
     private handleRawReceipt(node: any) {
         try {
             const { attrs } = node;
-            trackerLogger.info(`[RAW RECEIPT] type=${attrs.type || 'none'} from=${maskId(attrs.from || '')} id=${attrs.id || ''}`);
             if ((attrs.type === 'inactive' || !attrs.type) && attrs.id && attrs.from && (baseNumber(attrs.from) === this.targetBase || this.probes.has(attrs.id))) {
                 this.processAck(attrs.id, attrs.from, attrs.type || 'delivery');
             }
