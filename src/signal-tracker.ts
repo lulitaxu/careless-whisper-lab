@@ -1,6 +1,7 @@
 import WebSocket from 'ws';
 import { RttClassifier } from './stats.js';
 import { NetworkChangeDetector } from './network.js';
+import { assessDeviceClass } from './device-class.js';
 import { maskId } from './privacy.js';
 
 export type ProbeMethod = 'reaction' | 'message';
@@ -402,6 +403,14 @@ export class SignalTracker {
                 rejectedOutliers: snap.rejectedOutliers,
                 pendingState: snap.pendingState,
                 network: metrics.network.snapshot(),
+                deviceClass: assessDeviceClass({
+                    samples: snap.samples,
+                    medianRtt: snap.median,
+                    madRtt: snap.mad,
+                    isPrimary: null,
+                    receiptTypes: { delivery: snap.samples },
+                    separability: snap.research.separability
+                }),
                 avg: snap.smoothedRtt || (metrics.recentRtts.length
                     ? metrics.recentRtts.reduce((a, b) => a + b, 0) / metrics.recentRtts.length
                     : 0)

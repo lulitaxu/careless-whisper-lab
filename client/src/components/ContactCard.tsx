@@ -379,6 +379,21 @@ export function ContactCard({
                                             <div className="mt-2">
                                                 <ConfidenceBar confidence={device.estimate.confidence} />
                                             </div>
+                                            {device.deviceClass && (
+                                                <div className="mt-2.5 rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 py-2">
+                                                    <p className="text-xs font-medium text-zinc-200">
+                                                        {device.deviceClass.label}
+                                                        {device.deviceClass.confidence !== undefined ? ` · ${device.deviceClass.confidence}% confidence` : ''}
+                                                    </p>
+                                                    {device.deviceClass.reasons.length > 0 && (
+                                                        <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] leading-4 text-zinc-400">
+                                                            {device.deviceClass.reasons.map(reason => (
+                                                                <li key={reason}>{reason}</li>
+                                                            ))}
+                                                        </ul>
+                                                    )}
+                                                </div>
+                                            )}
                                         </li>
                                     ))}
                                 </ul>

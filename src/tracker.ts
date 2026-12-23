@@ -3,6 +3,7 @@ import { WASocket, proto } from '@whiskeysockets/baileys';
 import { pino } from 'pino';
 import { RttClassifier } from './stats.js';
 import { NetworkChangeDetector } from './network.js';
+import { assessDeviceClass } from './device-class.js';
 import { maskId } from './privacy.js';
 
 const logger = pino({
@@ -91,6 +92,7 @@ interface DeviceMetrics {
     lastUpdate: number;
     lastAckAt: number | null;
     receiptCount: number;
+    receiptTypes: Record<string, number>;
     classifier: RttClassifier;
     network: NetworkChangeDetector;
     confidence: number;
@@ -109,6 +111,7 @@ interface BufferedAck {
     deviceJid: string;
     specifiedDevice: boolean;
     atMono: number;
+    receiptType: string;
 }
 
 function baseNumber(jid: string): string {
@@ -523,13 +526,13 @@ export class WhatsAppTracker {
             if (buffered) {
                 this.bufferedAcks.delete(msgId);
                 for (const ack of [...buffered].sort((a, b) => Number(b.specifiedDevice) - Number(a.specifiedDevice))) {
-                    if (ack.atMono >= startMono) this.recordAck(msgId, record, ack.deviceJid, ack.specifiedDevice, ack.atMono);
+                    if (ack.atMono >= startMono) this.recordAck(msgId, record, ack.deviceJid, ack.specifiedDevice, ack.atMono, ack.receiptType);
                 }
             }
         });
     }
 
-    private recordAck(msgId: string, record: ProbeRecord, deviceJid: string, specifiedDevice: boolean, ackMono: number): boolean {
+    private recordAck(msgId: string, record: ProbeRecord, deviceJid: string, specifiedDevice: boolean, ackMono: number, receiptType = 'delivery'): boolean {
         if (record.ackedDevices.has(deviceJid)) return false;
         if (!specifiedDevice && record.ackedDevices.size > 0) return false;
         record.ackedDevices.add(deviceJid);
@@ -538,7 +541,7 @@ export class WhatsAppTracker {
         const rtt = Math.max(1, Math.round(ackMono - record.startMono));
         trackerLogger.debug(`[TRACKING] ACK received for ${msgId} from ${maskId(deviceJid)}, RTT: ${rtt}ms`);
         if (this.deviceMetrics.has(deviceJid) || this.deviceMetrics.size < MAX_DEVICES) {
-            this.addMeasurementForDevice(deviceJid, rtt);
+            this.addMeasurementForDevice(deviceJid, rtt, receiptType);
         } else {
             this.sendUpdate();
         }
@@ -600,12 +603,12 @@ export class WhatsAppTracker {
                 if (oldestId !== undefined && oldestId !== msgId) this.bufferedAcks.delete(oldestId);
                 else return;
             }
-            existing.push({ deviceJid, specifiedDevice, atMono: nowMono });
+            existing.push({ deviceJid, specifiedDevice, atMono: nowMono, receiptType: type });
             this.bufferedAcks.set(msgId, existing);
             trackerLogger.debug(`[ACK PROCESS] Buffered early ${type} ack for ${msgId} from ${maskId(deviceJid)}`);
             return;
         }
-        this.recordAck(msgId, record, deviceJid, specifiedDevice, performance.now());
+        this.recordAck(msgId, record, deviceJid, specifiedDevice, performance.now(), type);
     }
 
     private analyzeUpdate(update: { key: proto.IMessageKey, update: Partial<proto.IWebMessageInfo> }) {
@@ -642,6 +645,7 @@ export class WhatsAppTracker {
                 lastUpdate: Date.now(),
                 lastAckAt: null,
                 receiptCount: 0,
+                receiptTypes: {},
                 classifier: new RttClassifier(),
                 network: new NetworkChangeDetector(),
                 confidence: 0
@@ -665,7 +669,7 @@ export class WhatsAppTracker {
         this.sendUpdate();
     }
 
-    private addMeasurementForDevice(jid: string, rtt: number) {
+    private addMeasurementForDevice(jid: string, rtt: number, receiptType = 'delivery') {
         const now = Date.now();
         const metrics = this.metricsFor(jid, 'Calibrating...', rtt);
         const result = metrics.classifier.add(rtt, now);
@@ -676,6 +680,7 @@ export class WhatsAppTracker {
         metrics.lastUpdate = now;
         metrics.lastAckAt = now;
         metrics.receiptCount += 1;
+        metrics.receiptTypes[receiptType] = (metrics.receiptTypes[receiptType] || 0) + 1;
         if (result.accepted) {
             metrics.recentRtts.push(rtt);
             if (metrics.recentRtts.length > 3) metrics.recentRtts.shift();
@@ -711,6 +716,15 @@ export class WhatsAppTracker {
                     rejectedOutliers: snap.rejectedOutliers,
                     pendingState: snap.pendingState,
                     network: metrics.network.snapshot(),
+                    deviceClass: assessDeviceClass({
+                        samples: snap.samples,
+                        medianRtt: snap.median,
+                        madRtt: snap.mad,
+                        isPrimary: deviceNumber(jid) === 0,
+                        receiptCount: metrics.receiptCount,
+                        receiptTypes: metrics.receiptTypes,
+                        separability: snap.research.separability
+                    }),
                     avg: snap.smoothedRtt || (metrics.recentRtts.length
                         ? metrics.recentRtts.reduce((a: number, b: number) => a + b, 0) / metrics.recentRtts.length
                         : 0)

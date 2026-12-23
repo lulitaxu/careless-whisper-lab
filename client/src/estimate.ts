@@ -27,6 +27,14 @@ export interface Estimate {
     probabilities?: StateProbabilities;
 }
 
+export interface DeviceClassGuess {
+    deviceClass: 'iOS' | 'Android' | 'Desktop' | 'Unknown';
+    label: string;
+    confidence?: number;
+    reasons: string[];
+    samples?: number;
+}
+
 export interface NormalizedDevice {
     key: string;
     label: string;
@@ -45,6 +53,7 @@ export interface NormalizedDevice {
         label?: string;
     };
     separability?: Separability;
+    deviceClass?: DeviceClassGuess;
 }
 
 export interface Separability {
@@ -336,6 +345,31 @@ function deviceLabel(record: Record<string, unknown>, index: number): string {
     return `Device ${index + 1}`;
 }
 
+export function parseDeviceClass(value: unknown): DeviceClassGuess | undefined {
+    if (!isRecord(value)) return undefined;
+    const raw = firstString(value, ['deviceClass', 'class', 'kind', 'label']);
+    if (!raw) return undefined;
+    const compact = raw.toLowerCase();
+    const deviceClass: DeviceClassGuess['deviceClass'] = compact.includes('ios') || compact.includes('iphone')
+        ? 'iOS'
+        : compact.includes('android')
+            ? 'Android'
+            : compact.includes('desktop') || compact.includes('companion')
+                ? 'Desktop'
+                : 'Unknown';
+    const reasonsRaw = value.reasons;
+    const reasons = Array.isArray(reasonsRaw)
+        ? reasonsRaw.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0).slice(0, 5)
+        : [];
+    return {
+        deviceClass,
+        label: deviceClass === 'Unknown' ? 'Unknown device class' : `Likely ${deviceClass}`,
+        confidence: normalizeConfidence(value.confidence),
+        reasons,
+        samples: finiteNumber(value.samples)
+    };
+}
+
 export function normalizeDevice(value: unknown, index: number): NormalizedDevice | null {
     if (!isRecord(value)) return null;
     const estimate = parseEstimate(value);
@@ -360,6 +394,7 @@ export function normalizeDevice(value: unknown, index: number): NormalizedDevice
                 label: firstString(networkRaw, ['label', 'message']) ?? undefined
             }
             : undefined,
+        deviceClass: parseDeviceClass(value.deviceClass ?? value.device_class ?? value.osGuess),
         separability: parseSeparability(
             value.separability ?? value.signalSeparability ?? value.separation ??
             (isRecord(value.research) ? value.research.separability : undefined) ??
