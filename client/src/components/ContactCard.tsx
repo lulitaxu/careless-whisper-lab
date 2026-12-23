@@ -256,7 +256,7 @@ export function ContactCard({
                                             <XAxis dataKey="timestamp" hide />
                                             <YAxis domain={['auto', 'auto']} unit=" ms" width={72} />
                                             <Tooltip
-                                                labelFormatter={(t: number) => new Date(t).toLocaleTimeString()}
+                                                labelFormatter={(t: unknown) => new Date(Number(t)).toLocaleTimeString()}
                                                 formatter={(value: unknown, name: unknown) => [`${Number(value).toFixed(0)} ms`, String(name)]}
                                                 contentStyle={{ borderRadius: '8px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }}
                                             />
