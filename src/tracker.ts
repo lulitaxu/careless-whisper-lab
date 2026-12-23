@@ -10,7 +10,7 @@ const logger = pino({
 
 export type ProbeMethod = 'delete' | 'reaction';
 
-const PROBE_INTERVAL_MS = 4000;
+const PROBE_INTERVAL_MS = 2500;
 const MIN_PROBE_GAP_MS = 500;
 const DEFAULT_PROBE_TIMEOUT_MS = 10000;
 const MAX_PROBE_TIMEOUT_MS = 25000;
@@ -105,6 +105,7 @@ export class WhatsAppTracker {
     private bufferedAcks: Map<string, BufferedAck> = new Map();
     private lastPresence: string | null = null;
     private probeMethod: ProbeMethod = 'delete';
+    private deleteTimeouts = 0;
     public onUpdate?: (data: any) => void;
     private listeners: Array<() => void> = [];
 
@@ -158,6 +159,15 @@ export class WhatsAppTracker {
             if (this.isCurrent(generation)) this.handleRawReceipt(node);
         };
         this.listen(this.sock.ws, 'CB:receipt', onReceipt);
+        const onReceiptUpdate = (updates: any) => {
+            if (!this.isCurrent(generation)) return;
+            for (const update of updates || []) {
+                const msgId = update.key?.id;
+                const fromJid = update.key?.remoteJid || update.key?.participant || this.targetJid;
+                if (msgId && this.probes.has(msgId)) this.processAck(msgId, fromJid, 'receipt_update');
+            }
+        };
+        this.listen(this.sock.ev, 'message-receipt.update', onReceiptUpdate);
 
         const onPresence = (update: any) => {
             if (!this.isCurrent(generation) || !update.presences) return;
@@ -279,7 +289,7 @@ export class WhatsAppTracker {
             return;
         }
         if (!this.isCurrent(generation)) return;
-        await this.registerProbe(msgId, startMono, generation);
+        void this.registerProbe(msgId, startMono, generation);
     }
 
     private registerProbe(msgId: string, startMono: number, generation: number): Promise<void> {
@@ -294,6 +304,10 @@ export class WhatsAppTracker {
                         trackerLogger.debug(`[PROBE TIMEOUT] Socket closed, not marking ${maskId(this.targetJid)} offline`);
                     } else {
                         trackerLogger.debug(`[PROBE TIMEOUT] No CLIENT ACK for ${msgId} after ${elapsed}ms`);
+                        if (this.probeMethod === 'delete' && ++this.deleteTimeouts >= 3) {
+                            this.probeMethod = 'reaction';
+                            trackerLogger.info('Delete probes got no client ack, switching to reaction probes');
+                        }
                         this.markDeviceOffline(this.targetJid, elapsed);
                     }
                 }
