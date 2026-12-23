@@ -9,7 +9,7 @@ export interface ActivityTimelineProps {
     data: ActivityTimelinePoint[];
 }
 
-type Category = 'Online' | 'Standby' | 'Offline' | 'Calibrating' | 'Uncertain';
+type Category = 'Foreground' | 'Screen on' | 'Online' | 'Standby' | 'Offline' | 'Calibrating' | 'Uncertain';
 
 interface Segment {
     category: Category;
@@ -20,17 +20,21 @@ interface Segment {
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 
 const CATEGORY_STYLES: Record<Category, { bar: string; dot: string }> = {
-    Online: { bar: 'bg-emerald-500 hover:bg-emerald-400', dot: 'bg-emerald-500' },
+    Foreground: { bar: 'bg-emerald-400 hover:bg-emerald-300', dot: 'bg-emerald-400' },
+    'Screen on': { bar: 'bg-teal-500 hover:bg-teal-400', dot: 'bg-teal-500' },
+    Online: { bar: 'bg-emerald-600 hover:bg-emerald-500', dot: 'bg-emerald-600' },
     Standby: { bar: 'bg-amber-500 hover:bg-amber-400', dot: 'bg-amber-500' },
     Offline: { bar: 'bg-red-500 hover:bg-red-400', dot: 'bg-red-500' },
     Calibrating: { bar: 'bg-slate-400 hover:bg-slate-300', dot: 'bg-slate-400' },
     Uncertain: { bar: 'bg-zinc-600 hover:bg-zinc-500', dot: 'bg-zinc-600' }
 };
 
-const LEGEND: Category[] = ['Online', 'Standby', 'Offline', 'Calibrating', 'Uncertain'];
+const LEGEND: Category[] = ['Foreground', 'Screen on', 'Online', 'Standby', 'Offline', 'Calibrating', 'Uncertain'];
 
 function categorize(state: string): Category {
     const value = state.trim().toLowerCase();
+    if (value.includes('foreground')) return 'Foreground';
+    if (value.replace(/[\s_-]+/g, '').includes('screenon')) return 'Screen on';
     if (value.includes('online')) return 'Online';
     if (value.includes('standby')) return 'Standby';
     if (value.includes('offline')) return 'Offline';
@@ -117,7 +121,7 @@ export function ActivityTimeline({ data }: ActivityTimelineProps) {
     return (
         <section
             aria-label="Activity timeline, last 24 hours"
-            className="rounded-xl border border-zinc-800 bg-zinc-950 p-4 shadow-sm sm:p-5"
+            className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 sm:p-5"
         >
             <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
                 <h5 className="text-sm font-medium text-zinc-100">Last 24 hours</h5>

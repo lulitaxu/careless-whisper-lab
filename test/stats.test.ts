@@ -202,3 +202,158 @@ test('confidence decays when the last sample is stale', () => {
   assert.ok(stale.confidence < fresh.confidence, `${stale.confidence} !< ${fresh.confidence}`);
   assert.ok(stale.confidence >= 20 && stale.confidence <= 95);
 });
+
+test('research estimate starts calibrating with an insufficient-samples separability reason', () => {
+  const empty = new RttClassifier().snapshot(T0);
+  assert.equal(empty.state, 'Calibrating...');
+  assert.equal(empty.research.state, 'Calibrating');
+  assert.equal(empty.research.confidence, 0);
+  assert.equal(empty.research.separability.verdict, 'no-usable-difference');
+  assert.equal(empty.research.separability.samples, 0);
+  assert.equal(empty.research.separability.overlap, 1);
+  assert.match(empty.research.separability.reason, /Only 0 samples/);
+  const few = feed(new RttClassifier(12, 300, 3), 1000, 6);
+  assert.equal(few.research.state, 'Calibrating');
+  assert.equal(few.research.confidence, few.confidence);
+  assert.match(few.research.separability.reason, /Only 6 samples/);
+  assert.match(few.research.separability.reason, /overlap/);
+});
+
+test('research estimate maps strong bimodal modes to Foreground and Standby', () => {
+  const classifier = new RttClassifier(12, 300, 3);
+  let out = classifier.snapshot(T0);
+  for (let i = 0; i < 60; i++) out = classifier.add(i % 2 ? 1600 : 650, T0 + i * 3000);
+  out = feed(classifier, 650, 4, 60);
+  assert.equal(out.state, 'Online');
+  assert.equal(out.research.state, 'Foreground');
+  assert.ok(out.research.confidence >= 70 && out.research.confidence <= 90);
+  assert.equal(out.research.separability.verdict, 'usable');
+  assert.ok(Math.abs(out.research.separability.lowModeRtt - 650) < 1);
+  assert.ok(Math.abs(out.research.separability.highModeRtt - 1600) < 1);
+  assert.ok(out.research.separability.modeRatio > 2.4);
+  assert.ok(out.research.separability.overlap < 0.05);
+  assert.equal(out.research.separability.middleModeSupported, false);
+  assert.match(out.research.separability.reason, /64 samples/);
+  assert.match(out.research.separability.reason, /estimated overlap/);
+  out = feed(classifier, 1600, 6, 64);
+  assert.equal(out.state, 'Standby');
+  assert.equal(out.research.state, 'Standby');
+  assert.ok(out.research.confidence >= 70 && out.research.confidence <= 90);
+  assert.equal(out.research.separability.verdict, 'usable');
+});
+
+test('research estimate supports ScreenOn only with a real middle mode', () => {
+  const build = (tail: number) => {
+    const classifier = new RttClassifier(12, 300, 3);
+    let out = classifier.snapshot(T0);
+    for (let i = 0; i < 60; i++) out = classifier.add([500, 1000, 1800][i % 3], T0 + i * 3000);
+    return feed(classifier, tail, 4, 60);
+  };
+  const middle = build(1000);
+  assert.equal(middle.research.state, 'ScreenOn');
+  assert.equal(middle.research.separability.verdict, 'usable');
+  assert.equal(middle.research.separability.middleModeSupported, true);
+  assert.ok(Math.abs(middle.research.separability.middleModeRtt - 1000) < 1);
+  assert.ok(middle.research.separability.middleModeShare >= 0.12);
+  assert.ok(middle.research.confidence > 55 && middle.research.confidence <= 85);
+  assert.equal(build(500).research.state, 'Foreground');
+  assert.equal(build(1800).research.state, 'Standby');
+});
+
+test('research ScreenOn without a middle mode stays low confidence', () => {
+  const classifier = new RttClassifier(12, 300, 3);
+  let out = classifier.snapshot(T0);
+  for (let i = 0; i < 60; i++) out = classifier.add(i % 2 ? 1600 : 650, T0 + i * 3000);
+  out = feed(classifier, 650, 4, 60);
+  out = feed(classifier, 1020, 3, 64);
+  assert.equal(out.research.state, 'ScreenOn');
+  assert.equal(out.research.separability.middleModeSupported, false);
+  assert.ok(out.research.confidence <= 55);
+});
+
+test('constant RTT is a single mode with no usable difference', () => {
+  const out = feed(new RttClassifier(12, 300, 3), 1000, 20);
+  assert.equal(out.state, 'Online');
+  assert.equal(out.research.state, 'ScreenOn');
+  assert.ok(out.research.confidence <= 35);
+  assert.equal(out.research.separability.verdict, 'no-usable-difference');
+  assert.equal(out.research.separability.modeRatio, 1);
+  assert.equal(out.research.separability.overlap, 1);
+  assert.match(out.research.separability.reason, /single timing mode/);
+});
+
+test('nearby modes report no usable difference despite clean clusters', () => {
+  const classifier = new RttClassifier(12, 300, 3);
+  let out = classifier.snapshot(T0);
+  for (let i = 0; i < 60; i++) out = classifier.add(i % 2 ? 1100 : 1000, T0 + i * 3000);
+  out = feed(classifier, 1000, 4, 60);
+  assert.equal(out.research.separability.verdict, 'no-usable-difference');
+  assert.ok(out.research.separability.modeRatio < 1.2);
+  assert.ok(out.research.confidence <= 35);
+  assert.match(out.research.separability.reason, /no usable timing difference/);
+});
+
+test('one broad unimodal distribution is not split into a usable signal', () => {
+  let seed = 42;
+  const rand = () => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed / 2147483648;
+  };
+  const normal = () => Math.sqrt(-2 * Math.log(rand())) * Math.cos(2 * Math.PI * rand());
+  const classifier = new RttClassifier(12, 300, 3);
+  let out = classifier.snapshot(T0);
+  for (let i = 0; i < 60; i++) {
+    out = classifier.add(Math.round(1000 * Math.exp(0.2 * normal())), T0 + i * 3000);
+  }
+  assert.equal(out.research.separability.verdict, 'no-usable-difference');
+  assert.ok(out.research.separability.bimodalityCoefficient < 0.4);
+  assert.ok(out.research.confidence <= 35);
+  assert.match(out.research.separability.reason, /one broad distribution/);
+});
+
+test('overlapping modes report a weak separability verdict with capped confidence', () => {
+  const classifier = new RttClassifier(12, 300, 3);
+  let out = classifier.snapshot(T0);
+  let index = 0;
+  for (let i = 0; i < 30; i++) {
+    out = classifier.add(Math.round(900 * Math.exp(0.12 * Math.sin(i * 2.399963))), T0 + index++ * 3000);
+    out = classifier.add(Math.round(1250 * Math.exp(0.12 * Math.cos(i * 1.7))), T0 + index++ * 3000);
+  }
+  out = feed(classifier, 900, 4, index);
+  assert.equal(out.research.state, 'Foreground');
+  assert.equal(out.research.separability.verdict, 'weak');
+  assert.ok(out.research.separability.overlap > 0.05 && out.research.separability.overlap <= 0.45);
+  assert.ok(out.research.confidence <= 65);
+  assert.match(out.research.separability.reason, /weakly separable/);
+});
+
+test('strong modes with few samples stay weak until more samples arrive', () => {
+  const classifier = new RttClassifier(12, 300, 3);
+  let out = classifier.snapshot(T0);
+  for (let i = 0; i < 12; i++) out = classifier.add(i % 2 ? 1600 : 650, T0 + i * 3000);
+  assert.equal(out.research.state, 'Calibrating');
+  assert.equal(out.research.separability.verdict, 'weak');
+  assert.match(out.research.separability.reason, /Only 12 samples/);
+});
+
+test('research estimate mirrors Offline with separability still reported', () => {
+  const classifier = new RttClassifier(12, 300, 3);
+  feed(classifier, 1000, 20);
+  const out = classifier.markOffline(T0 + 60000);
+  assert.equal(out.state, 'OFFLINE');
+  assert.equal(out.research.state, 'Offline');
+  assert.equal(out.research.confidence, out.confidence);
+  assert.equal(out.research.separability.samples, 20);
+  assert.equal(out.research.separability.verdict, 'no-usable-difference');
+});
+
+test('research confidence decays when the last sample is stale', () => {
+  const classifier = new RttClassifier(12, 300, 3);
+  let out = classifier.snapshot(T0);
+  for (let i = 0; i < 60; i++) out = classifier.add(i % 2 ? 1600 : 650, T0 + i * 3000);
+  const fresh = feed(classifier, 650, 4, 60);
+  const stale = classifier.snapshot(T0 + 63 * 3000 + 600000);
+  assert.equal(stale.research.state, 'Foreground');
+  assert.ok(stale.research.confidence < fresh.research.confidence);
+  assert.ok(stale.research.confidence >= 10);
+});

@@ -1,6 +1,6 @@
 # Device Activity Tracker: Defensive Research Fork
 
-A local, consent-gated research tool that measures messaging delivery-receipt round-trip time (RTT) on WhatsApp and Signal, then estimates whether a device looks active, idle, or unreachable.
+A local, consent-gated research tool that measures messaging delivery-receipt round-trip time (RTT) on WhatsApp and Signal, then estimates whether a device looks like it is in the foreground, screen on, standby, or offline, with a confidence score and an honest Uncertain when the signal cannot separate the states.
 
 This is a hardened fork of [gommzystudio/device-activity-tracker](https://github.com/gommzystudio/device-activity-tracker), built to study the privacy issue described in the paper "Careless Whisper: Exploiting Silent Delivery Receipts to Monitor Users on Mobile Instant Messengers" (Gegenhuber et al., University of Vienna and SBA Research). See [CHANGES.md](CHANGES.md) for exactly what this fork changed and what has not been verified yet.
 
@@ -8,16 +8,18 @@ This is a hardened fork of [gommzystudio/device-activity-tracker](https://github
 
 ## What it does, in plain English
 
-Messaging apps send back a silent delivery receipt when a message reaches a device. That receipt usually returns faster when the phone is awake and in use, and slower when the phone is locked and saving battery. This tool sends small probe messages on a timer, measures how long each receipt takes, and turns that timing signal into one of four states:
+Messaging apps send back a silent delivery receipt when a message reaches a device. That receipt usually returns fastest when the app is open in the foreground, slower when the screen is on but the app is in the background, and slowest when the phone is locked and saving battery. This tool sends small probe messages on a timer, measures how long each receipt takes, and turns that timing signal into a three-state estimate, plus Offline when no receipt comes back at all. Each state is shown with a confidence score.
 
 | State | Meaning | What it does not mean |
 | --- | --- | --- |
 | Calibrating | Fewer than 12 usable samples so far. No verdict yet. | Nothing. Wait for calibration. |
-| Online | Receipts are returning fast for this device. | It does not prove a person is holding the phone. |
-| Standby | Receipts are returning slowly for this device. | It does not prove the person is asleep or away. |
-| OFFLINE | No delivery receipt arrived before the timeout. | It does not prove the phone is switched off. No signal, airplane mode, a dead battery, or an app problem look the same. |
+| Foreground | Receipts are returning at the fastest speed seen for this device, consistent with the app being open in the foreground. | It does not prove a person is reading the chat, or even holding the phone. |
+| ScreenOn | Receipts are returning at a middle speed, consistent with the screen being on but the app not in the foreground, for example another app open or the home screen showing. | It does not prove what the person is doing on the phone. This is also the hardest state to separate from the other two. |
+| Standby | Receipts are returning slowly for this device, consistent with a locked or dozing phone. | It does not prove the person is asleep or away. |
+| Offline | No delivery receipt arrived before the timeout. | It does not prove the phone is switched off. No signal, airplane mode, a dead battery, or an app problem look the same. |
+| Uncertain | The timing bands overlap too much, or confidence is too low, to name a state honestly. | It is not a failure to hide. It is the correct answer when the signal cannot separate the states. |
 
-The output is a probability-style signal about device behaviour, not a fact about a person. Treat it that way in any report or demo.
+The output is a probability-style signal about device behaviour, not a fact about a person. Treat it that way in any report or demo. Confidence is a signal-quality score from sample count and distance from the baseline. It is not measured accuracy. Real accuracy only comes from a ground-truth labelled test, described below.
 
 ## Why this matters
 
@@ -43,7 +45,56 @@ A single RTT number is noisy, so the classifier works on the pattern, not one sa
 - **Hysteresis band:** There are two thresholds, one below and one above the median, instead of a single cut-off line. Readings inside the band keep the current state. This stops the display flipping back and forth near the boundary.
 - **Confirmation:** A state change needs 3 samples in a row pointing the same way before it is shown.
 - **Rolling window:** Only the last 300 samples per device count, so the baseline slowly adapts when the device moves from Wi-Fi to mobile data.
-- **Confidence:** A heuristic score from sample count and distance from the median, capped at 95 percent. It is a signal-quality score invented by this codebase, not a measured probability. Never quote it as accuracy.
+- **Confidence:** A heuristic score from sample count and distance from the median, capped at 95 percent, shown with the Foreground, ScreenOn, Standby, or Offline state. It is a signal-quality score invented by this codebase, not a measured probability. Never quote it as accuracy. When confidence is low or the bands overlap, the honest output is Uncertain.
+
+## Consent-gated research features
+
+These features exist to measure the leak properly on your own device, or on a device whose owner explicitly agreed to the test. They make the measurement more honest. They do not make it a surveillance tool, and the consent gate still applies before any of them run.
+
+### Per-device receipt separation and device count
+
+One account can be signed in on several devices at once: a phone, a tablet, a linked desktop or web session. Each device returns its own delivery receipt at its own speed. If those receipts are merged into one stream, a fast desktop receipt can make a locked phone look active, and the baseline becomes meaningless.
+
+So receipts are separated per device. Each device keeps its own sample stream, its own baseline, and its own state estimate, and the dashboard shows how many devices are answering. Read the count plainly: it is the number of devices that returned receipts during the test, not proof of how many devices exist on the account. A device that is off, offline, or not returning receipts will not be counted.
+
+### Samsung slow-probe mode (30 seconds)
+
+Some Samsung phones handle frequent probes badly. Aggressive battery management can batch, delay, or drop the responses, which flattens the timing difference the test depends on, and frequent probing is also needless load on the target device.
+
+The Samsung slow-probe profile sends one probe every 30 seconds instead of every 3.0 to 3.5 seconds. The trade-off is honest and unavoidable: less load and cleaner samples, but slower detection, slower calibration (12 usable samples take about 6 minutes), and state changes are noticed later. Use it when the target is a Samsung device, or whenever the normal rate produces flat or erratic samples. A slower, cleaner signal beats a fast, noisy one.
+
+### Ground-truth labelling, accuracy, and confusion
+
+Confidence is a guess about signal quality. Ground truth is how you replace guessing with a measurement.
+
+During a consented test, the operator labels the true state by hand as it happens: app open in the foreground, screen on with the app in the background, phone locked in standby, phone in airplane mode for offline. The tool then compares its predicted state against the labelled state for the same moments and reports:
+
+- **Accuracy:** the share of labelled moments the tool classified correctly.
+- **Confusion:** which states get mixed up with which. For example, ScreenOn predicted as Foreground, or Standby predicted as ScreenOn. The confusion breakdown matters more than the headline accuracy, because it shows exactly where the signal is weak.
+
+Limits: accuracy measured this way is only valid for that device, that app version, and that network, during that session. It does not transfer to another phone or from Wi-Fi to mobile data. Labels are also only as good as the operator: a label entered late, or a state changed without labelling it, corrupts the result. Label carefully, and say in any write-up exactly what was tested.
+
+### Separability verdict
+
+Before trusting any state estimate, the tool checks whether the timing bands for Foreground, ScreenOn, and Standby actually separate on this device and network. If the bands sit apart, the verdict says the states are separable and classification is meaningful. If the bands overlap heavily, the verdict says so, and the correct output is Uncertain rather than a forced label.
+
+This is the most important honesty feature in the fork. Some phones, app versions, and networks leak no usable timing difference at all. A "not separable" verdict is a valid research result, not a bug to tune away. Do not adjust thresholds until the answer looks good. That manufactures a finding.
+
+### Own-connection health
+
+The tool also watches its own side of the connection: the linked WhatsApp session, or the local Signal API connection. If your own session drops, your network fails, or the local API stops answering, receipts stop arriving for reasons that have nothing to do with the target device.
+
+Own-connection health exists so that failure is reported as your problem, not misread as the target going Offline. If the health check is bad, discard the samples from that period. They say nothing about the target.
+
+### Explicitly not included
+
+The following are deliberately not in this fork, and will not be added:
+
+- **No battery or data drain.** No feature whose purpose is to wear down the target device's battery or consume its mobile data. Probing is rate limited, and the Samsung profile probes slower still.
+- **No prekey drain.** No exhausting of Signal prekeys or similar key material to force fallback behaviour or degrade the target's security.
+- **No stealth or rate-limit evasion.** No hiding probe traffic, rotating identities, or working around WhatsApp or Signal rate limits and abuse controls. If the platform slows or blocks probing, that limit stands.
+
+If a technique only works by harming the target device, weakening its security, or evading the platform's protections, it is out of scope for this project.
 
 ## Architecture
 
@@ -102,8 +153,12 @@ Be honest about these in any demo or write-up:
 - RTT mixes device state with network quality, distance to the server, Wi-Fi versus mobile data, VPN use, battery saver, doze mode, app version, and server load. A slow receipt can mean a busy network, not an idle phone.
 - The baseline is per device and per network. A threshold learned on home Wi-Fi does not transfer to mobile data. Recalibrate after any network change and compare against known states: phone in hand and unlocked, phone locked on a desk, phone in airplane mode.
 - Background activity (backups, updates, other apps waking the radio) can make an idle phone look active.
-- Some phones and app versions batch or delay receipts, which flattens the difference between Online and Standby until the signal is useless. A flat result is a valid research result.
-- Confidence is a heuristic, not measured accuracy. Real accuracy needs a labelled test: record the true state by hand for a few hours, then compare.
+- Some phones and app versions batch or delay receipts, which flattens the difference between Foreground, ScreenOn, and Standby until the signal is useless. The separability verdict exists to say so plainly. A flat result is a valid research result.
+- ScreenOn is the weakest state. Its timing sits between Foreground and Standby, so it is the one most often confused with its neighbours. Expect the confusion breakdown to show this.
+- Per-device separation helps, but a second answering device still changes what the account-level picture means. Always say which device a result came from.
+- The Samsung 30 second profile trades speed for cleaner samples. Short state changes between probes can be missed entirely.
+- If own-connection health is bad, samples from that period are invalid, even if they look plausible.
+- Confidence is a heuristic, not measured accuracy. Real accuracy needs a ground-truth labelled test: record the true state by hand for a few hours, then compare, and report the confusion breakdown, not just the headline number. That accuracy belongs to the tested device, app version, network, and session only.
 - Live WhatsApp and Signal tracking in this fork has not been verified end to end yet, because that needs a linked account and a consented target. Backend typecheck, unit tests, and local health and export-auth smoke tests passed. The client production build was not run. See CHANGES.md.
 
 ## Requirements
@@ -222,7 +277,9 @@ See [.env.example](.env.example) for the full annotated list. The short version:
 | QR code will not scan or session keeps dropping | Stale linked-device session | Stop the server, delete `auth_info_baileys/`, restart, and scan again. This logs the old session out |
 | Stuck on Calibrating | Receipts are not arriving, so samples never reach 12 | Check the target number format, that the target has the app, and that your linked account is connected |
 | State flips often or looks wrong | Noisy network, battery saver, or a baseline learned on another network | Test on one stable network, recalibrate, and compare against known phone states before trusting it |
-| Always Standby or always Online | This device or app version may not leak a usable timing difference | Record it as a finding. Do not tune thresholds until it "works"; that manufactures a result |
+| Always one state, or always Uncertain | This device or app version may not leak a usable timing difference, which the separability verdict should state | Record it as a finding. On a Samsung target, retry with the 30 second slow-probe profile. Do not tune thresholds until it "works"; that manufactures a result |
+| Target shows Offline but the phone is in your hand | Your own linked session or local Signal API may have dropped | Check own-connection health first, and discard samples from the bad period |
+| Device count looks too high or too low | The count is devices that returned receipts in this test, not devices on the account | A silent device is not counted. Check for linked desktop, web, or tablet sessions before reading the phone state |
 | "Rate limit: wait a minute" | More than 30 add-contact attempts in a minute on one socket | Wait 60 seconds. The limit is intentional |
 | Consent error when adding a number | Checkbox unticked, basis not chosen, or CLI input missing `OWN` / `AGREED` | Complete the consent step. There is no bypass, by design |
 | Port already in use | Another process holds 3000, 3001, or 8080 | Stop that process or change `PORT` and `CLIENT_ORIGIN` together |
@@ -242,16 +299,25 @@ Short, accurate answers for demos, interviews, and questions from other develope
 "It is a defensive research fork that reproduces the Careless Whisper finding: WhatsApp and Signal delivery receipts return at different speeds depending on device state, so silent probes can leak activity patterns. My fork adds consent gating, localhost-only defaults, masked logs, and a more honest classifier so the test can be run safely on consented devices."
 
 **How does the detection work?**
-"We send a probe every three seconds or so and time the delivery receipt. The first twelve samples calibrate a per-device baseline using the median and MAD. After that, a smoothed reading is compared against a two-sided threshold band, and a state change needs three samples in a row. That gives Online, Standby, or Offline with a confidence score."
+"We send a probe every three seconds or so and time the delivery receipt. The first twelve samples calibrate a per-device baseline using the median and MAD. After that, a smoothed reading is compared against the timing bands, and a state change needs three samples in a row. That gives Foreground, ScreenOn, or Standby, plus Offline when no receipt returns, each with a confidence score. Receipts are separated per device, so a linked desktop cannot make a locked phone look active."
 
 **Why median and MAD instead of an average?**
 "Network timing has heavy outliers. One five-second spike would drag an average around and flip the state. The median and MAD describe the typical value and typical spread while ignoring rare spikes, and we reject samples beyond six sigma outright."
 
 **How accurate is it?**
-"Honestly, it depends on the device, the app version, and the network, and the confidence number is a heuristic, not measured accuracy. The right way to claim accuracy is a labelled test against known phone states on the same network. Until that is done, I present it as a signal, not proof."
+"Honestly, it depends on the device, the app version, and the network, and the confidence number is a heuristic, not measured accuracy. The right way to claim accuracy is a ground-truth labelled test: label the true state by hand during a consented session, then report accuracy and the confusion breakdown, meaning which states get mixed up. ScreenOn is usually the weakest. That number only holds for the tested device and network. Until that is done, I present it as a signal, not proof."
+
+**What if the timing bands overlap?**
+"Then the separability verdict says the states are not separable on that device and network, and the output is Uncertain. Forcing a label anyway would manufacture a result. A flat signal is a valid finding."
+
+**Why is there a Samsung mode?**
+"Samsung battery management can batch or delay responses to frequent probes, which flattens the timing signal. The slow-probe profile sends one probe every 30 seconds. Samples are cleaner and load is lower, but calibration takes about six minutes and state changes are noticed later."
+
+**How do you know an Offline result is real?**
+"Two checks. Receipts are separated per device, so we know which device stopped answering. And own-connection health watches our linked session, so if our side drops, that is reported as our failure instead of the target going offline. Offline still does not prove the phone is switched off. No signal or airplane mode look the same."
 
 **Is this a surveillance tool?**
-"No. It only runs locally, it requires a consent declaration before tracking, identifiers are masked in logs and storage, and it is rate limited. The point is to demonstrate and measure a privacy leak so it can be mitigated."
+"No. It only runs locally, it requires a consent declaration before tracking, identifiers are masked in logs and storage, and it is rate limited. Battery or data drain, prekey drain, and stealth or rate-limit evasion are explicitly not included. The point is to demonstrate and measure a privacy leak so it can be mitigated."
 
 **What is the security model?**
 "Localhost binding by default, a timing-safe access token for sockets and export, a single allowed CORS origin, and a hard refusal to bind to a non-localhost address without a token. The honest limits are no TLS and a token stored in browser local storage, which is why it must stay on localhost."

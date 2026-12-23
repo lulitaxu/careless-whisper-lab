@@ -7,7 +7,7 @@ import { pino } from 'pino';
 import { Boom } from '@hapi/boom';
 import { chmod, lstat, mkdir } from 'fs/promises';
 import { isAbsolute, relative, resolve } from 'path';
-import { WhatsAppTracker, ProbeMethod } from './tracker.js';
+import { WhatsAppTracker, ProbeMethod, DEFAULT_PROBE_INTERVAL_MS, SLOW_PROBE_INTERVAL_MS } from './tracker.js';
 import { SignalTracker, getSignalAccounts, checkSignalNumber } from './signal-tracker.js';
 import { cleanNumber, maskId, validateConsent } from './privacy.js';
 import { isStrongAuthToken, tokenMatches, RateLimiter } from './auth.js';
@@ -114,6 +114,54 @@ const eventLimiter = new RateLimiter(120, 60000);
 const MAX_TRACKERS = 20;
 const MAX_SOCKETS = 20;
 
+let isWhatsAppConnected = false;
+let globalSlowProbeMode = false;
+const whatsAppHealth = {
+  state: 'unknown' as 'open' | 'closed' | 'connecting' | 'unknown',
+  lastOpenAt: null as number | null,
+  lastCloseAt: null as number | null,
+  lastProbeAt: null as number | null,
+  lastAckAt: null as number | null,
+  lastProbeErrorAt: null as number | null,
+};
+
+function slowProbeModeState() {
+  return {
+    enabled: globalSlowProbeMode,
+    probeIntervalMs: globalSlowProbeMode ? SLOW_PROBE_INTERVAL_MS : DEFAULT_PROBE_INTERVAL_MS,
+  };
+}
+
+function whatsAppHealthSnapshot() {
+  for (const entry of trackers.values()) {
+    if (entry.platform === 'whatsapp') {
+      noteWhatsAppTrackerHealth({ ownConnection: (entry.tracker as WhatsAppTracker).getOwnConnectionHealth() });
+    }
+  }
+  return {
+    state: whatsAppHealth.state,
+    connected: isWhatsAppConnected && whatsAppHealth.state === 'open',
+    lastOpenAt: whatsAppHealth.lastOpenAt,
+    lastCloseAt: whatsAppHealth.lastCloseAt,
+    lastProbeAt: whatsAppHealth.lastProbeAt,
+    lastAckAt: whatsAppHealth.lastAckAt,
+    lastProbeErrorAt: whatsAppHealth.lastProbeErrorAt,
+    slowProbeMode: globalSlowProbeMode,
+    probeIntervalMs: slowProbeModeState().probeIntervalMs,
+  };
+}
+
+function noteWhatsAppTrackerHealth(updateData: any): void {
+  const own = updateData?.ownConnection;
+  if (!own || typeof own !== 'object') return;
+  for (const key of ['lastProbeAt', 'lastAckAt', 'lastProbeErrorAt'] as const) {
+    const value = own[key];
+    if (typeof value === 'number' && Number.isFinite(value) && (whatsAppHealth[key] === null || value > whatsAppHealth[key])) {
+      whatsAppHealth[key] = value;
+    }
+  }
+}
+
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', false);
@@ -128,7 +176,7 @@ app.use((req, res, next) => {
 app.use(cors({ origin: CLIENT_ORIGIN, methods: ['GET'], allowedHeaders: ['x-tracker-token'], credentials: false, maxAge: 600 }));
 app.get('/health', (req, res) => {
   if (!healthLimiter.allow(clientIp(req.ip))) return res.status(429).json({ error: 'rate limit' });
-  return res.json({ ok: true });
+  return res.json({ ok: true, whatsapp: whatsAppHealthSnapshot() });
 });
 app.get('/api/export', async (req, res) => {
   const ip = clientIp(req.ip);
@@ -178,7 +226,6 @@ const io = new Server(httpServer, {
 });
 
 let sock: any;
-let isWhatsAppConnected = false;
 let isSignalConnected = false;
 let signalAccountNumber: string | null = null;
 let globalProbeMethod: ProbeMethod = 'delete';
@@ -217,37 +264,56 @@ async function connectToWhatsApp(): Promise<void> {
     if (!authDirectoryStat.isDirectory() || authDirectoryStat.isSymbolicLink()) throw new Error('invalid WhatsApp auth directory');
     await chmod(BAILEYS_AUTH_DIR, 0o700).catch(() => undefined);
     const { state, saveCreds } = await useMultiFileAuthState(BAILEYS_AUTH_DIR);
-    sock = makeWASocket({
+    whatsAppHealth.state = 'connecting';
+    io.emit('whatsapp-health', whatsAppHealthSnapshot());
+    const socket = makeWASocket({
       auth: state,
       logger: pino({ level: process.env.DEBUG ? 'debug' : 'silent' }),
       markOnlineOnConnect: true,
       printQRInTerminal: false,
     });
-    sock.ev.on('connection.update', async (update: any) => {
+    sock = socket;
+    socket.ev.on('connection.update', async (update: any) => {
       const { connection, lastDisconnect, qr } = update || {};
       if (typeof qr === 'string' && qr.length <= 4096) {
         currentWhatsAppQr = qr;
         io.emit('qr', qr);
       }
       if (connection === 'close') {
-        isWhatsAppConnected = false;
+        if (sock === socket) {
+          isWhatsAppConnected = false;
+          whatsAppHealth.state = 'closed';
+          whatsAppHealth.lastCloseAt = Date.now();
+        }
         currentWhatsAppQr = null;
         const shouldReconnect = (lastDisconnect?.error as Boom)?.output?.statusCode !== DisconnectReason.loggedOut;
         console.log(`WhatsApp connection closed, reconnecting: ${shouldReconnect}`);
+        io.emit('whatsapp-health', whatsAppHealthSnapshot());
         if (shouldReconnect) scheduleWhatsAppReconnect();
+      } else if (connection === 'connecting') {
+        if (sock === socket && !isWhatsAppConnected) {
+          whatsAppHealth.state = 'connecting';
+          io.emit('whatsapp-health', whatsAppHealthSnapshot());
+        }
       } else if (connection === 'open') {
         isWhatsAppConnected = true;
+        whatsAppHealth.state = 'open';
+        whatsAppHealth.lastOpenAt = Date.now();
         currentWhatsAppQr = null;
         whatsAppReconnectAttempts = 0;
         console.log('WhatsApp connection opened');
+        for (const entry of trackers.values()) {
+          if (entry.platform === 'whatsapp') (entry.tracker as WhatsAppTracker).setSocket(socket);
+        }
         io.emit('connection-open');
+        io.emit('whatsapp-health', whatsAppHealthSnapshot());
       }
     });
-    sock.ev.on('creds.update', saveCreds);
-    sock.ev.on('messaging-history.set', ({ chats, contacts, messages, isLatest }: any) => {
+    socket.ev.on('creds.update', saveCreds);
+    socket.ev.on('messaging-history.set', ({ chats, contacts, messages, isLatest }: any) => {
       console.log(`[SESSION] History sync - Chats: ${Array.isArray(chats) ? chats.length : 0}, Contacts: ${Array.isArray(contacts) ? contacts.length : 0}, Messages: ${Array.isArray(messages) ? messages.length : 0}, Latest: ${isLatest === true}`);
     });
-    sock.ev.on('messages.update', (updates: any) => {
+    socket.ev.on('messages.update', (updates: any) => {
       if (!Array.isArray(updates)) return;
       for (const update of updates.slice(0, 100)) {
         console.log(`[MSG UPDATE] Target: ${maskId(update?.key?.remoteJid)}, Status: ${typeof update?.update?.status === 'number' ? update.update.status : 'unknown'}, FromMe: ${update?.key?.fromMe === true}, Keys: ${Object.keys(update?.update || {}).join(',')}`);
@@ -255,6 +321,10 @@ async function connectToWhatsApp(): Promise<void> {
     });
   } catch (error) {
     console.error(`[WHATSAPP] Connection setup failed: ${errorName(error)}`);
+    isWhatsAppConnected = false;
+    whatsAppHealth.state = 'closed';
+    whatsAppHealth.lastCloseAt = Date.now();
+    io.emit('whatsapp-health', whatsAppHealthSnapshot());
     scheduleWhatsAppReconnect();
   } finally {
     whatsAppConnecting = false;
@@ -429,6 +499,8 @@ io.on('connection', (socket) => {
   socket.emit('signal-api-status', { available: signalApiAvailable });
   if (signalLinkingInProgress && currentSignalQrImage) socket.emit('signal-qr-image', currentSignalQrImage);
   socket.emit('probe-method', globalProbeMethod);
+  socket.emit('slow-probe-mode', slowProbeModeState());
+  socket.emit('whatsapp-health', whatsAppHealthSnapshot());
 
   socket.on('get-tracked-contacts', () => {
     if (!eventLimiter.allow(socket.id)) return;
@@ -529,13 +601,23 @@ io.on('connection', (socket) => {
         await store.append({ ts: new Date().toISOString(), platform, targetMasked: maskId(number), state: `CONSENT:${consent.basis}`, rtt: 0 });
         const tracker = new WhatsAppTracker(sock, result.jid);
         tracker.setProbeMethod(globalProbeMethod);
+        tracker.setSlowProbeMode(globalSlowProbeMode);
         trackers.set(result.jid, { tracker, platform: 'whatsapp' });
         tracker.onUpdate = (updateData: any) => {
-          const device = Array.isArray(updateData?.devices) ? updateData.devices[0] : undefined;
+          noteWhatsAppTrackerHealth(updateData);
+          const devices = Array.isArray(updateData?.devices) ? updateData.devices : [];
+          const device = devices.find((candidate: any) => candidate?.jid === updateData?.lastAckDeviceJid) || devices[0];
           if (device && typeof device === 'object') {
             store.append({ ts: new Date().toISOString(), platform: 'whatsapp', targetMasked: maskId(number), state: device.state, rtt: device.rtt, confidence: device.confidence, median: device.median }).catch(() => undefined);
           }
-          io.emit('tracker-update', { ...updateData, jid: result.jid, platform: 'whatsapp' });
+          io.emit('tracker-update', {
+            ...updateData,
+            jid: result.jid,
+            platform: 'whatsapp',
+            slowProbeMode: globalSlowProbeMode,
+            probeIntervalMs: slowProbeModeState().probeIntervalMs,
+            ownConnection: whatsAppHealthSnapshot(),
+          });
         };
         tracker.startTracking();
         let profilePicture: string | null = null;
@@ -587,6 +669,21 @@ io.on('connection', (socket) => {
     }
     io.emit('probe-method', method);
     console.log(`Probe method changed to: ${method}`);
+  });
+
+  socket.on('set-slow-probe-mode', (enabled: unknown) => {
+    if (!eventLimiter.allow(socket.id)) return;
+    if (typeof enabled !== 'boolean') {
+      socket.emit('error', { message: 'Invalid slow probe mode' });
+      return;
+    }
+    globalSlowProbeMode = enabled;
+    for (const entry of trackers.values()) {
+      if (entry.platform === 'whatsapp') (entry.tracker as WhatsAppTracker).setSlowProbeMode(enabled);
+    }
+    io.emit('slow-probe-mode', slowProbeModeState());
+    io.emit('whatsapp-health', whatsAppHealthSnapshot());
+    console.log(`Slow probe mode changed to: ${enabled} (${slowProbeModeState().probeIntervalMs}ms)`);
   });
 });
 

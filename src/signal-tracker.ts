@@ -392,7 +392,7 @@ export class SignalTracker {
                 jid: id,
                 state: metrics.state,
                 rtt: metrics.lastRtt,
-                confidence: snap.confidence,
+                confidence: snap.confidence, research: snap.research,
                 median: snap.median,
                 samples: snap.samples,
                 threshold: snap.threshold,

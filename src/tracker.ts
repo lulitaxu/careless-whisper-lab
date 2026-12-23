@@ -10,13 +10,31 @@ const logger = pino({
 });
 
 export type ProbeMethod = 'delete' | 'reaction';
+export type OwnConnectionState = 'open' | 'closed' | 'connecting' | 'unknown';
 
-const PROBE_INTERVAL_MS = 2500;
-const MIN_PROBE_GAP_MS = 500;
+export interface OwnConnectionHealth {
+    state: OwnConnectionState;
+    connected: boolean;
+    lastOpenAt: number | null;
+    lastCloseAt: number | null;
+    lastProbeAt: number | null;
+    lastAckAt: number | null;
+    lastProbeErrorAt: number | null;
+}
+
+export interface SlowProbeModeState {
+    enabled: boolean;
+    probeIntervalMs: number;
+}
+
+export const DEFAULT_PROBE_INTERVAL_MS = 2000;
+export const SLOW_PROBE_INTERVAL_MS = 30000;
+
 const DEFAULT_PROBE_TIMEOUT_MS = 10000;
 const MAX_PROBE_TIMEOUT_MS = 25000;
 const BUFFERED_ACK_TTL_MS = 30000;
 const MAX_BUFFERED_ACKS = 64;
+const MAX_DEVICES = 16;
 
 class TrackerLogger {
     private isDebugMode: boolean;
@@ -71,6 +89,8 @@ interface DeviceMetrics {
     state: string;
     lastRtt: number;
     lastUpdate: number;
+    lastAckAt: number | null;
+    receiptCount: number;
     classifier: RttClassifier;
     network: NetworkChangeDetector;
     confidence: number;
@@ -78,12 +98,16 @@ interface DeviceMetrics {
 
 interface ProbeRecord {
     startMono: number;
-    acked: boolean;
+    ackedDevices: Set<string>;
+    ownOutage: boolean;
+    resolved: boolean;
     resolve: () => void;
     timeout: NodeJS.Timeout | null;
 }
 
 interface BufferedAck {
+    deviceJid: string;
+    specifiedDevice: boolean;
     atMono: number;
 }
 
@@ -96,6 +120,23 @@ function canonicalJid(jid: string): string {
     return server ? `${baseNumber(jid)}@${server}` : baseNumber(jid);
 }
 
+export function canonicalDeviceJid(jid: unknown): string | null {
+    if (typeof jid !== 'string' || jid.length > 128) return null;
+    const match = /^([A-Za-z0-9._-]+)(?::(\d{1,3}))?@([A-Za-z0-9.-]+)$/.exec(jid.trim());
+    if (!match) return null;
+    const device = match[2] === undefined ? 0 : Number.parseInt(match[2], 10);
+    return `${match[1]}:${device}@${match[3].toLowerCase()}`;
+}
+
+function hasDeviceSuffix(jid: unknown): boolean {
+    return typeof jid === 'string' && /^[^@:]+:\d{1,3}@/.test(jid.trim());
+}
+
+function deviceNumber(jid: string): number {
+    const match = /:(\d+)@/.exec(jid);
+    return match ? Number.parseInt(match[1], 10) : 0;
+}
+
 export class WhatsAppTracker {
     private sock: WASocket;
     private targetJid: string;
@@ -104,10 +145,18 @@ export class WhatsAppTracker {
     private generation: number = 0;
     private deviceMetrics: Map<string, DeviceMetrics> = new Map();
     private probes: Map<string, ProbeRecord> = new Map();
-    private bufferedAcks: Map<string, BufferedAck> = new Map();
+    private bufferedAcks: Map<string, BufferedAck[]> = new Map();
     private lastPresence: string | null = null;
     private probeMethod: ProbeMethod = 'delete';
-    private deleteTimeouts = 0;
+    private slowProbeMode: boolean = false;
+    private ownState: OwnConnectionState = 'unknown';
+    private lastOpenAt: number | null = null;
+    private lastCloseAt: number | null = null;
+    private lastProbeAt: number | null = null;
+    private lastAckAt: number | null = null;
+    private lastAckDeviceJid: string | null = null;
+    private lastProbeErrorAt: number | null = null;
+    private wakeWaiters: Set<() => void> = new Set();
     public onUpdate?: (data: any) => void;
     private listeners: Array<() => void> = [];
 
@@ -116,6 +165,7 @@ export class WhatsAppTracker {
         this.targetJid = canonicalJid(targetJid);
         this.targetBase = baseNumber(targetJid);
         trackerLogger.setDebugMode(debugMode);
+        this.refreshOwnStateFromSocket();
     }
 
     public setProbeMethod(method: ProbeMethod) {
@@ -127,6 +177,90 @@ export class WhatsAppTracker {
         return this.probeMethod;
     }
 
+    public setSlowProbeMode(enabled: boolean): SlowProbeModeState {
+        if (typeof enabled !== 'boolean') throw new TypeError('slow probe mode must be a boolean');
+        if (enabled !== this.slowProbeMode) {
+            this.slowProbeMode = enabled;
+            trackerLogger.info(`\n🐢 Slow probe mode ${enabled ? 'enabled' : 'disabled'} (${this.getProbeIntervalMs()}ms cadence)\n`);
+            this.wakeProbeWait();
+            if (this.isTracking) this.sendUpdate();
+        }
+        return this.getSlowProbeModeState();
+    }
+
+    public getSlowProbeMode(): boolean {
+        return this.slowProbeMode;
+    }
+
+    public getProbeIntervalMs(): number {
+        return this.slowProbeMode ? SLOW_PROBE_INTERVAL_MS : DEFAULT_PROBE_INTERVAL_MS;
+    }
+
+    public getSlowProbeModeState(): SlowProbeModeState {
+        return { enabled: this.slowProbeMode, probeIntervalMs: this.getProbeIntervalMs() };
+    }
+
+    public getOwnConnectionHealth(): OwnConnectionHealth {
+        this.refreshOwnStateFromSocket();
+        return {
+            state: this.ownState,
+            connected: this.ownState === 'open',
+            lastOpenAt: this.lastOpenAt,
+            lastCloseAt: this.lastCloseAt,
+            lastProbeAt: this.lastProbeAt,
+            lastAckAt: this.lastAckAt,
+            lastProbeErrorAt: this.lastProbeErrorAt
+        };
+    }
+
+    public setSocket(sock: WASocket) {
+        if (!sock || sock === this.sock) return;
+        this.clearListeners();
+        this.sock = sock;
+        this.refreshOwnStateFromSocket();
+        if (!this.isTracking) return;
+        const generation = this.generation;
+        this.bindListeners(generation);
+        void this.subscribePresence(generation);
+        this.wakeProbeWait();
+        this.sendUpdate();
+    }
+
+    private primaryDeviceJid(): string {
+        return canonicalDeviceJid(this.targetJid) || `${this.targetBase}:0@s.whatsapp.net`;
+    }
+
+    private refreshOwnStateFromSocket() {
+        const ws: any = (this.sock as any)?.ws;
+        if (!ws) return;
+        if (ws.isOpen === true) this.noteOwnState('open', false);
+        else if (ws.isConnecting === true) this.noteOwnState('connecting', false);
+        else if (ws.isClosed === true || ws.isClosing === true) this.noteOwnState('closed', false);
+    }
+
+    private noteOwnState(state: OwnConnectionState, emitUpdate: boolean) {
+        const changed = state !== this.ownState;
+        this.ownState = state;
+        if (state === 'open' && changed) this.lastOpenAt = Date.now();
+        if (state === 'closed' && changed) this.lastCloseAt = Date.now();
+        if (state === 'closed' || state === 'connecting') {
+            for (const record of this.probes.values()) record.ownOutage = true;
+        }
+        if (changed) {
+            this.wakeProbeWait();
+            if (emitUpdate && this.isTracking) this.sendUpdate();
+        }
+    }
+
+    private ownConnectionReady(): boolean {
+        this.refreshOwnStateFromSocket();
+        return this.ownState === 'open' || this.ownState === 'unknown';
+    }
+
+    private wakeProbeWait() {
+        for (const wake of [...this.wakeWaiters]) wake();
+    }
+
     private listen(emitter: any, event: string, handler: (...args: any[]) => void) {
         emitter.on(event, handler);
         this.listeners.push(() => {
@@ -136,21 +270,33 @@ export class WhatsAppTracker {
         });
     }
 
+    private clearListeners() {
+        for (const off of this.listeners) {
+            try { off(); } catch { }
+        }
+        this.listeners = [];
+    }
+
+    private clearProbes() {
+        for (const record of this.probes.values()) {
+            if (record.timeout) clearTimeout(record.timeout);
+            if (!record.resolved) {
+                record.resolved = true;
+                record.resolve();
+            }
+        }
+        this.probes.clear();
+    }
+
     private isCurrent(generation: number): boolean {
         return this.isTracking && generation === this.generation;
     }
 
-    public async startTracking() {
-        if (this.isTracking) return;
-        this.isTracking = true;
-        const generation = ++this.generation;
-        trackerLogger.info(`\n✅ Tracking started for ${maskId(this.targetJid)}`);
-        trackerLogger.info(`Probe method: ${this.probeMethod === 'delete' ? 'Delete' : 'Reaction'}\n`);
-
+    private bindListeners(generation: number) {
         const onMessages = (updates: any) => {
-            if (!this.isCurrent(generation)) return;
+            if (!this.isCurrent(generation) || !Array.isArray(updates)) return;
             for (const update of updates) {
-                if (update.key.remoteJid && update.key.fromMe && (baseNumber(update.key.remoteJid) === this.targetBase || (update.key.id && this.probes.has(update.key.id)))) {
+                if (update?.key?.remoteJid && update.key.fromMe && (baseNumber(update.key.remoteJid) === this.targetBase || (update.key.id && this.probes.has(update.key.id)))) {
                     this.analyzeUpdate(update);
                 }
             }
@@ -161,18 +307,25 @@ export class WhatsAppTracker {
             if (this.isCurrent(generation)) this.handleRawReceipt(node);
         };
         this.listen(this.sock.ws, 'CB:receipt', onReceipt);
+
         const onReceiptUpdate = (updates: any) => {
-            if (!this.isCurrent(generation)) return;
-            for (const update of updates || []) {
-                const msgId = update.key?.id;
-                const fromJid = update.key?.remoteJid || update.key?.participant || this.targetJid;
-                if (msgId && this.probes.has(msgId)) this.processAck(msgId, fromJid, 'receipt_update');
+            if (!this.isCurrent(generation) || !Array.isArray(updates)) return;
+            for (const update of updates) {
+                const msgId = update?.key?.id;
+                if (!msgId) continue;
+                const receipt = update.receipt || {};
+                if (!receipt.receiptTimestamp && (receipt.readTimestamp || receipt.playedTimestamp)) continue;
+                const participant = update.key?.participant;
+                const sourceJid = hasDeviceSuffix(participant) ? participant : (receipt.userJid || update.key?.remoteJid || participant || this.targetJid);
+                if (this.probes.has(msgId) || baseNumber(String(sourceJid)) === this.targetBase) {
+                    this.processAck(msgId, sourceJid, 'receipt_update', hasDeviceSuffix(participant));
+                }
             }
         };
         this.listen(this.sock.ev, 'message-receipt.update', onReceiptUpdate);
 
         const onPresence = (update: any) => {
-            if (!this.isCurrent(generation) || !update.presences) return;
+            if (!this.isCurrent(generation) || !update?.presences) return;
             for (const [jid, presenceData] of Object.entries<any>(update.presences)) {
                 if (baseNumber(jid) === this.targetBase && presenceData?.lastKnownPresence) {
                     this.lastPresence = presenceData.lastKnownPresence;
@@ -183,42 +336,78 @@ export class WhatsAppTracker {
         };
         this.listen(this.sock.ev, 'presence.update', onPresence);
 
+        const onConnection = (update: any) => {
+            if (!this.isCurrent(generation)) return;
+            const connection = update?.connection;
+            if (connection === 'open') this.noteOwnState('open', true);
+            else if (connection === 'close') this.noteOwnState('closed', true);
+            else if (connection === 'connecting') this.noteOwnState('connecting', true);
+        };
+        this.listen(this.sock.ev, 'connection.update', onConnection);
+    }
+
+    private async subscribePresence(generation: number) {
         try {
             await this.sock.presenceSubscribe(this.targetJid);
-            trackerLogger.debug(`[PRESENCE] Successfully subscribed to presence for ${maskId(this.targetJid)}`);
+            if (this.isCurrent(generation)) {
+                trackerLogger.debug(`[PRESENCE] Successfully subscribed to presence for ${maskId(this.targetJid)}`);
+            }
         } catch (err) {
             trackerLogger.debug('[PRESENCE] Error subscribing to presence:', err);
         }
+    }
 
+    public async startTracking() {
+        if (this.isTracking) return;
+        this.isTracking = true;
+        const generation = ++this.generation;
+        trackerLogger.info(`\n✅ Tracking started for ${maskId(this.targetJid)}`);
+        trackerLogger.info(`Probe method: ${this.probeMethod === 'delete' ? 'Delete' : 'Reaction'}\n`);
+        this.refreshOwnStateFromSocket();
+        this.bindListeners(generation);
+        await this.subscribePresence(generation);
         if (!this.isCurrent(generation)) return;
-
-        if (this.onUpdate) {
-            this.onUpdate({
-                devices: [],
-                deviceCount: 1,
-                presence: this.lastPresence,
-                median: 0,
-                threshold: 0
-            });
-        }
-
+        this.sendUpdate();
         void this.probeLoop(generation);
     }
 
     private async probeLoop(generation: number) {
         while (this.isCurrent(generation)) {
-            const cycleStart = performance.now();
+            const cycleStartWall = Date.now();
+            const jitterMs = Math.floor(Math.random() * 100);
             try {
-                await this.sendProbe(generation);
+                if (this.ownConnectionReady()) {
+                    await this.sendProbe(generation);
+                } else {
+                    trackerLogger.debug(`[PROBE] Own WhatsApp connection is ${this.ownState}, skipping probe for ${maskId(this.targetJid)}`);
+                }
             } catch (err) {
                 logger.error(err, 'Error sending probe');
             }
             if (!this.isCurrent(generation)) return;
-            const elapsed = performance.now() - cycleStart;
-            const delay = 2000 + Math.floor(Math.random() * 100);
+            await this.waitForNextProbe(generation, cycleStartWall, jitterMs);
+        }
+    }
+
+    private async waitForNextProbe(generation: number, cycleStartWall: number, jitterMs: number) {
+        const startedNotReady = !this.ownConnectionReady();
+        while (this.isCurrent(generation)) {
+            if (startedNotReady && this.ownState === 'open') return;
+            const deadline = cycleStartWall + this.getProbeIntervalMs() + jitterMs;
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) return;
             await new Promise<void>((resolve) => {
-                const timer = setTimeout(resolve, delay);
+                let settled = false;
+                const wake = () => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    this.wakeWaiters.delete(wake);
+                    resolve();
+                };
+                const timer = setTimeout(wake, remaining);
                 timer.unref?.();
+                this.wakeWaiters.add(wake);
             });
         }
     }
@@ -269,24 +458,31 @@ export class WhatsAppTracker {
     }
 
     private probeTimeoutMs(): number {
-        const metrics = this.deviceMetrics.get(this.targetJid);
-        if (!metrics) return DEFAULT_PROBE_TIMEOUT_MS;
-        const snap = metrics.classifier.snapshot();
-        if (snap.samples < 12 || snap.median <= 0) return DEFAULT_PROBE_TIMEOUT_MS;
-        return Math.min(MAX_PROBE_TIMEOUT_MS, Math.max(DEFAULT_PROBE_TIMEOUT_MS, Math.round(snap.median * 6)));
+        const metrics = this.deviceMetrics.get(this.primaryDeviceJid()) || this.deviceMetrics.values().next().value;
+        let timeout = DEFAULT_PROBE_TIMEOUT_MS;
+        if (metrics) {
+            const snap = metrics.classifier.snapshot();
+            if (snap.samples >= 12 && snap.median > 0) {
+                timeout = Math.min(MAX_PROBE_TIMEOUT_MS, Math.max(DEFAULT_PROBE_TIMEOUT_MS, Math.round(snap.median * 6)));
+            }
+        }
+        return this.slowProbeMode ? Math.max(timeout, SLOW_PROBE_INTERVAL_MS) : timeout;
     }
 
     private async dispatchProbe(message: any, generation: number) {
         const startMono = performance.now();
+        this.lastProbeAt = Date.now();
         let result: any;
         try {
             result = await this.sock.sendMessage(this.targetJid, message);
         } catch (err) {
+            this.lastProbeErrorAt = Date.now();
             logger.error(err, 'Failed to send probe message');
             return;
         }
         const msgId = result?.key?.id;
         if (!msgId) {
+            this.lastProbeErrorAt = Date.now();
             trackerLogger.debug('[PROBE ERROR] Failed to get message ID from send result');
             return;
         }
@@ -296,79 +492,131 @@ export class WhatsAppTracker {
 
     private registerProbe(msgId: string, startMono: number, generation: number): Promise<void> {
         return new Promise<void>((resolve) => {
-            const record: ProbeRecord = { startMono, acked: false, resolve, timeout: null };
+            const record: ProbeRecord = {
+                startMono,
+                ackedDevices: new Set(),
+                ownOutage: !this.ownConnectionReady(),
+                resolved: false,
+                resolve,
+                timeout: null
+            };
             this.probes.set(msgId, record);
             record.timeout = setTimeout(() => {
                 this.probes.delete(msgId);
-                if (!record.acked && this.isCurrent(generation)) {
+                if (record.ackedDevices.size === 0 && this.isCurrent(generation)) {
                     const elapsed = Math.round(performance.now() - startMono);
-                    if ((this.sock.ws as any)?.isOpen === false) {
-                        trackerLogger.debug(`[PROBE TIMEOUT] Socket closed, not marking ${maskId(this.targetJid)} offline`);
+                    if (record.ownOutage || !this.ownConnectionReady()) {
+                        trackerLogger.debug(`[PROBE TIMEOUT] Own connection ${this.ownState}, not marking ${maskId(this.targetJid)} offline`);
+                        this.sendUpdate();
                     } else {
                         trackerLogger.debug(`[PROBE TIMEOUT] No CLIENT ACK for ${msgId} after ${elapsed}ms`);
-                        this.markDeviceOffline(this.targetJid, elapsed);
+                        this.markDevicesOffline(elapsed);
                     }
                 }
-                resolve();
+                if (!record.resolved) {
+                    record.resolved = true;
+                    resolve();
+                }
             }, this.probeTimeoutMs());
+            record.timeout.unref?.();
             const buffered = this.bufferedAcks.get(msgId);
             if (buffered) {
                 this.bufferedAcks.delete(msgId);
-                if (buffered.atMono >= startMono) this.completeProbe(msgId, record, buffered.atMono);
+                for (const ack of [...buffered].sort((a, b) => Number(b.specifiedDevice) - Number(a.specifiedDevice))) {
+                    if (ack.atMono >= startMono) this.recordAck(msgId, record, ack.deviceJid, ack.specifiedDevice, ack.atMono);
+                }
             }
         });
     }
 
-    private completeProbe(msgId: string, record: ProbeRecord, ackMono: number) {
-        if (record.acked) return;
-        record.acked = true;
-        if (record.timeout) clearTimeout(record.timeout);
-        this.probes.delete(msgId);
+    private recordAck(msgId: string, record: ProbeRecord, deviceJid: string, specifiedDevice: boolean, ackMono: number): boolean {
+        if (record.ackedDevices.has(deviceJid)) return false;
+        if (!specifiedDevice && record.ackedDevices.size > 0) return false;
+        record.ackedDevices.add(deviceJid);
+        this.lastAckAt = Date.now();
+        this.lastAckDeviceJid = deviceJid;
         const rtt = Math.max(1, Math.round(ackMono - record.startMono));
-        trackerLogger.debug(`[TRACKING] ACK received for ${msgId} from ${maskId(this.targetJid)}, RTT: ${rtt}ms`);
-        this.addMeasurementForDevice(this.targetJid, rtt);
-        record.resolve();
+        trackerLogger.debug(`[TRACKING] ACK received for ${msgId} from ${maskId(deviceJid)}, RTT: ${rtt}ms`);
+        if (this.deviceMetrics.has(deviceJid) || this.deviceMetrics.size < MAX_DEVICES) {
+            this.addMeasurementForDevice(deviceJid, rtt);
+        } else {
+            this.sendUpdate();
+        }
+        if (!record.resolved) {
+            record.resolved = true;
+            record.resolve();
+        }
+        return true;
     }
 
     private handleRawReceipt(node: any) {
         try {
-            const { attrs } = node;
-            if ((attrs.type === 'inactive' || !attrs.type) && attrs.id && attrs.from && (baseNumber(attrs.from) === this.targetBase || this.probes.has(attrs.id))) {
-                this.processAck(attrs.id, attrs.from, attrs.type || 'delivery');
+            const attrs = node?.attrs;
+            if (!attrs || (attrs.type && attrs.type !== 'inactive')) return;
+            const sourceJid = attrs.participant || attrs.from;
+            if (!sourceJid) return;
+            if (attrs.recipient && baseNumber(String(sourceJid)) !== this.targetBase) return;
+            const ids: string[] = [];
+            if (typeof attrs.id === 'string' && attrs.id) ids.push(attrs.id);
+            const content = Array.isArray(node.content) ? node.content : [];
+            for (const child of content) {
+                const items = Array.isArray(child?.content) ? child.content : [];
+                for (const item of items) {
+                    if (item?.tag === 'item' && typeof item.attrs?.id === 'string' && item.attrs.id) ids.push(item.attrs.id);
+                }
+            }
+            for (const msgId of ids) {
+                if (baseNumber(String(sourceJid)) === this.targetBase || this.probes.has(msgId)) {
+                    this.processAck(msgId, sourceJid, attrs.type || 'delivery', true);
+                }
             }
         } catch (err) {
             trackerLogger.debug(`[RAW RECEIPT] Error handling receipt: ${err}`);
         }
     }
 
-    private processAck(msgId: string, fromJid: string, type: string) {
-        if (!msgId || !fromJid) return;
-        if (baseNumber(fromJid) !== this.targetBase && !this.probes.has(msgId)) return;
+    private processAck(msgId: string, fromJid: unknown, type: string, specifiedDevice: boolean) {
+        const deviceJid = canonicalDeviceJid(fromJid);
+        if (!msgId || !deviceJid) return;
+        if (baseNumber(deviceJid) !== this.targetBase && !this.probes.has(msgId)) return;
         const record = this.probes.get(msgId);
         if (!record) {
             const nowMono = performance.now();
-            for (const [id, ack] of this.bufferedAcks) {
-                if (nowMono - ack.atMono > BUFFERED_ACK_TTL_MS) this.bufferedAcks.delete(id);
+            let bufferedCount = 0;
+            for (const [id, acks] of this.bufferedAcks) {
+                const kept = acks.filter((ack) => nowMono - ack.atMono <= BUFFERED_ACK_TTL_MS);
+                if (kept.length) {
+                    this.bufferedAcks.set(id, kept);
+                    bufferedCount += kept.length;
+                } else {
+                    this.bufferedAcks.delete(id);
+                }
             }
-            if (this.bufferedAcks.size >= MAX_BUFFERED_ACKS) {
-                const oldest = this.bufferedAcks.keys().next().value;
-                if (oldest !== undefined) this.bufferedAcks.delete(oldest);
+            const existing = this.bufferedAcks.get(msgId) || [];
+            if (existing.some((ack) => ack.deviceJid === deviceJid && ack.specifiedDevice === specifiedDevice)) return;
+            if (!specifiedDevice && existing.some((ack) => ack.specifiedDevice)) return;
+            if (bufferedCount >= MAX_BUFFERED_ACKS) {
+                const oldestId = this.bufferedAcks.keys().next().value;
+                if (oldestId !== undefined && oldestId !== msgId) this.bufferedAcks.delete(oldestId);
+                else return;
             }
-            if (!this.bufferedAcks.has(msgId)) this.bufferedAcks.set(msgId, { atMono: nowMono });
-            trackerLogger.debug(`[ACK PROCESS] Buffered early ${type} ack for ${msgId}`);
+            existing.push({ deviceJid, specifiedDevice, atMono: nowMono });
+            this.bufferedAcks.set(msgId, existing);
+            trackerLogger.debug(`[ACK PROCESS] Buffered early ${type} ack for ${msgId} from ${maskId(deviceJid)}`);
             return;
         }
-        this.completeProbe(msgId, record, performance.now());
+        this.recordAck(msgId, record, deviceJid, specifiedDevice, performance.now());
     }
 
     private analyzeUpdate(update: { key: proto.IMessageKey, update: Partial<proto.IWebMessageInfo> }) {
         const status = update.update.status;
         const msgId = update.key.id;
-        const fromJid = update.key.remoteJid;
+        const participant = (update.key as any).participant;
+        const fromJid = hasDeviceSuffix(participant) ? participant : update.key.remoteJid;
         if (!msgId || !fromJid) return;
         trackerLogger.debug(`[TRACKING] Message Update - ID: ${msgId}, JID: ${maskId(fromJid)}, Status: ${status} (${this.getStatusName(status)})`);
         if (status === 3) {
-            this.processAck(msgId, fromJid, 'client_ack');
+            this.processAck(msgId, fromJid, 'client_ack', hasDeviceSuffix(participant));
         }
     }
 
@@ -385,42 +633,49 @@ export class WhatsAppTracker {
     }
 
     private metricsFor(jid: string, initialState: string, rtt: number): DeviceMetrics {
-        const key = canonicalJid(jid);
-        let metrics = this.deviceMetrics.get(key);
+        let metrics = this.deviceMetrics.get(jid);
         if (!metrics) {
             metrics = {
                 recentRtts: [],
                 state: initialState,
                 lastRtt: rtt,
                 lastUpdate: Date.now(),
+                lastAckAt: null,
+                receiptCount: 0,
                 classifier: new RttClassifier(),
                 network: new NetworkChangeDetector(),
                 confidence: 0
             };
-            this.deviceMetrics.set(key, metrics);
+            this.deviceMetrics.set(jid, metrics);
         }
         return metrics;
     }
 
-    private markDeviceOffline(jid: string, timeout: number) {
-        const metrics = this.metricsFor(jid, 'OFFLINE', timeout);
-        const result = metrics.classifier.markOffline();
-        metrics.state = result.state;
-        metrics.confidence = result.confidence;
-        metrics.lastRtt = timeout;
-        metrics.lastUpdate = Date.now();
-        trackerLogger.info(`\n🔴 Device ${maskId(jid)} marked as OFFLINE (no CLIENT ACK after ${timeout}ms)\n`);
+    private markDevicesOffline(timeout: number) {
+        const deviceJids = this.deviceMetrics.size ? [...this.deviceMetrics.keys()] : [this.primaryDeviceJid()];
+        for (const jid of deviceJids) {
+            const metrics = this.metricsFor(jid, 'OFFLINE', timeout);
+            const result = metrics.classifier.markOffline();
+            metrics.state = result.state;
+            metrics.confidence = result.confidence;
+            metrics.lastRtt = timeout;
+            metrics.lastUpdate = Date.now();
+            trackerLogger.info(`\n🔴 Device ${maskId(jid)} marked as OFFLINE (no CLIENT ACK after ${timeout}ms)\n`);
+        }
         this.sendUpdate();
     }
 
     private addMeasurementForDevice(jid: string, rtt: number) {
+        const now = Date.now();
         const metrics = this.metricsFor(jid, 'Calibrating...', rtt);
-        const result = metrics.classifier.add(rtt, Date.now());
-        metrics.network.add(rtt, Date.now());
+        const result = metrics.classifier.add(rtt, now);
+        metrics.network.add(rtt, now);
         metrics.state = result.state;
         metrics.confidence = result.confidence;
         metrics.lastRtt = rtt;
-        metrics.lastUpdate = Date.now();
+        metrics.lastUpdate = now;
+        metrics.lastAckAt = now;
+        metrics.receiptCount += 1;
         if (result.accepted) {
             metrics.recentRtts.push(rtt);
             if (metrics.recentRtts.length > 3) metrics.recentRtts.shift();
@@ -431,35 +686,48 @@ export class WhatsAppTracker {
 
     private sendUpdate() {
         const now = Date.now();
-        const devices = Array.from(this.deviceMetrics.entries()).map(([jid, metrics]) => {
-            const snap = metrics.classifier.snapshot(now);
-            return {
-                jid,
-                state: metrics.state,
-                rtt: metrics.lastRtt,
-                confidence: snap.confidence,
-                median: snap.median,
-                samples: snap.samples,
-                threshold: snap.threshold,
-                thresholdLow: snap.thresholdLow,
-                thresholdHigh: snap.thresholdHigh,
-                smoothedRtt: snap.smoothedRtt,
-                rejectedOutliers: snap.rejectedOutliers,
-                pendingState: snap.pendingState,
-                network: metrics.network.snapshot(),
-                avg: snap.smoothedRtt || (metrics.recentRtts.length
-                    ? metrics.recentRtts.reduce((a: number, b: number) => a + b, 0) / metrics.recentRtts.length
-                    : 0)
-            };
-        });
-        const target = devices.find((device) => device.jid === this.targetJid) ?? devices[0];
+        const devices = Array.from(this.deviceMetrics.entries())
+            .sort(([a], [b]) => deviceNumber(a) - deviceNumber(b) || a.localeCompare(b))
+            .map(([jid, metrics]) => {
+                const snap = metrics.classifier.snapshot(now);
+                return {
+                    jid,
+                    deviceJid: jid,
+                    isPrimary: deviceNumber(jid) === 0,
+                    state: metrics.state,
+                    rtt: metrics.lastRtt,
+                    lastRtt: metrics.lastRtt,
+                    receiptCount: metrics.receiptCount,
+                    lastAckAt: metrics.lastAckAt,
+                    lastUpdate: metrics.lastUpdate,
+                    confidence: snap.confidence,
+                    research: snap.research,
+                    median: snap.median,
+                    samples: snap.samples,
+                    threshold: snap.threshold,
+                    thresholdLow: snap.thresholdLow,
+                    thresholdHigh: snap.thresholdHigh,
+                    smoothedRtt: snap.smoothedRtt,
+                    rejectedOutliers: snap.rejectedOutliers,
+                    pendingState: snap.pendingState,
+                    network: metrics.network.snapshot(),
+                    avg: snap.smoothedRtt || (metrics.recentRtts.length
+                        ? metrics.recentRtts.reduce((a: number, b: number) => a + b, 0) / metrics.recentRtts.length
+                        : 0)
+                };
+            });
+        const target = devices.find((device) => device.jid === this.primaryDeviceJid()) ?? devices[0];
         if (this.onUpdate) {
             this.onUpdate({
                 devices,
-                deviceCount: devices.length || 1,
+                deviceCount: devices.length,
                 presence: this.lastPresence,
                 median: target?.median || 0,
-                threshold: target?.threshold || 0
+                threshold: target?.threshold || 0,
+                lastAckDeviceJid: this.lastAckDeviceJid,
+                slowProbeMode: this.slowProbeMode,
+                probeIntervalMs: this.getProbeIntervalMs(),
+                ownConnection: this.getOwnConnectionHealth()
             });
         }
     }
@@ -475,16 +743,10 @@ export class WhatsAppTracker {
     public stopTracking() {
         this.generation++;
         this.isTracking = false;
-        for (const off of this.listeners) {
-            try { off(); } catch { }
-        }
-        this.listeners = [];
-        for (const record of this.probes.values()) {
-            if (record.timeout) clearTimeout(record.timeout);
-            record.resolve();
-        }
-        this.probes.clear();
+        this.clearListeners();
+        this.clearProbes();
         this.bufferedAcks.clear();
+        this.wakeProbeWait();
         logger.info('Stopping tracking');
     }
 }

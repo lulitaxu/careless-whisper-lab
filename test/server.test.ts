@@ -190,7 +190,14 @@ after(async () => {
 test('health is public and returns ok with security headers', async () => {
   const response = await fetch(`${server.baseUrl}/health`);
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { ok: true });
+  const body = await response.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.whatsapp.connected, false);
+  assert.ok(['unknown', 'connecting', 'closed'].includes(body.whatsapp.state));
+  assert.equal(body.whatsapp.lastProbeAt, null);
+  assert.equal(body.whatsapp.lastAckAt, null);
+  assert.equal(body.whatsapp.slowProbeMode, false);
+  assert.equal(body.whatsapp.probeIntervalMs, 2000);
   assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(response.headers.get('x-frame-options'), 'DENY');
   assert.equal(response.headers.get('cache-control'), 'no-store');
@@ -287,6 +294,11 @@ test('authenticated socket receives initial status events', async () => {
   assert.match(connected, /"sid"/);
   assert.deepEqual(await socket.waitForEvent('signal-api-status'), { available: false });
   assert.equal(await socket.waitForEvent('probe-method'), 'delete');
+  assert.deepEqual(await socket.waitForEvent('slow-probe-mode'), { enabled: false, probeIntervalMs: 2000 });
+  const health = await socket.waitForEvent('whatsapp-health');
+  assert.equal(health.connected, false);
+  assert.equal(health.slowProbeMode, false);
+  assert.equal(health.probeIntervalMs, 2000);
   await socket.emit('get-tracked-contacts');
   assert.deepEqual(await socket.waitForEvent('tracked-contacts'), []);
 });
@@ -380,4 +392,28 @@ test('server starts on a wildcard host when a strong token is set', async () => 
   } finally {
     await wildcard.stop();
   }
+});
+
+test('set-slow-probe-mode validates booleans, broadcasts state and updates health', async () => {
+  const socket = await SocketClient.connect(server.baseUrl, TOKEN);
+  await socket.waitForPacket((packet) => packet.startsWith('40'));
+  assert.deepEqual(await socket.waitForEvent('slow-probe-mode'), { enabled: false, probeIntervalMs: 2000 });
+  for (const invalid of ['yes', 1, null, {}, []]) {
+    await socket.emit('set-slow-probe-mode', invalid);
+    assert.match((await socket.waitForEvent('error')).message, /Invalid slow probe mode/);
+  }
+  await socket.emit('set-slow-probe-mode', true);
+  assert.deepEqual(await socket.waitForEvent('slow-probe-mode'), { enabled: true, probeIntervalMs: 30000 });
+  const slowHealth = await (await fetch(`${server.baseUrl}/health`)).json();
+  assert.equal(slowHealth.whatsapp.slowProbeMode, true);
+  assert.equal(slowHealth.whatsapp.probeIntervalMs, 30000);
+  const second = await SocketClient.connect(server.baseUrl, TOKEN);
+  await second.waitForPacket((packet) => packet.startsWith('40'));
+  assert.deepEqual(await second.waitForEvent('slow-probe-mode'), { enabled: true, probeIntervalMs: 30000 });
+  await socket.emit('set-slow-probe-mode', false);
+  assert.deepEqual(await socket.waitForEvent('slow-probe-mode'), { enabled: false, probeIntervalMs: 2000 });
+  assert.deepEqual(await second.waitForEvent('slow-probe-mode'), { enabled: false, probeIntervalMs: 2000 });
+  const health = await (await fetch(`${server.baseUrl}/health`)).json();
+  assert.equal(health.whatsapp.slowProbeMode, false);
+  assert.equal(health.whatsapp.probeIntervalMs, 2000);
 });
