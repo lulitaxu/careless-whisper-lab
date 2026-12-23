@@ -213,7 +213,7 @@ export class WhatsAppTracker {
             }
             if (!this.isCurrent(generation)) return;
             const elapsed = performance.now() - cycleStart;
-            const delay = Math.max(MIN_PROBE_GAP_MS, PROBE_INTERVAL_MS - elapsed);
+            const delay = 2000 + Math.floor(Math.random() * 100);
             await new Promise<void>((resolve) => {
                 const timer = setTimeout(resolve, delay);
                 timer.unref?.();
@@ -304,10 +304,6 @@ export class WhatsAppTracker {
                         trackerLogger.debug(`[PROBE TIMEOUT] Socket closed, not marking ${maskId(this.targetJid)} offline`);
                     } else {
                         trackerLogger.debug(`[PROBE TIMEOUT] No CLIENT ACK for ${msgId} after ${elapsed}ms`);
-                        if (this.probeMethod === 'delete' && ++this.deleteTimeouts >= 3) {
-                            this.probeMethod = 'reaction';
-                            trackerLogger.info('Delete probes got no client ack, switching to reaction probes');
-                        }
                         this.markDeviceOffline(this.targetJid, elapsed);
                     }
                 }
