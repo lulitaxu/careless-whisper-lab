@@ -147,7 +147,7 @@ export class WhatsAppTracker {
         const onMessages = (updates: any) => {
             if (!this.isCurrent(generation)) return;
             for (const update of updates) {
-                if (update.key.remoteJid && baseNumber(update.key.remoteJid) === this.targetBase && update.key.fromMe) {
+                if (update.key.remoteJid && update.key.fromMe && (baseNumber(update.key.remoteJid) === this.targetBase || (update.key.id && this.probes.has(update.key.id)))) {
                     this.analyzeUpdate(update);
                 }
             }
@@ -321,7 +321,7 @@ export class WhatsAppTracker {
     private handleRawReceipt(node: any) {
         try {
             const { attrs } = node;
-            if (attrs.type === 'inactive' && attrs.id && attrs.from && baseNumber(attrs.from) === this.targetBase) {
+            if (attrs.type === 'inactive' && attrs.id && attrs.from && (baseNumber(attrs.from) === this.targetBase || this.probes.has(attrs.id))) {
                 this.processAck(attrs.id, attrs.from, 'inactive');
             }
         } catch (err) {
@@ -330,7 +330,8 @@ export class WhatsAppTracker {
     }
 
     private processAck(msgId: string, fromJid: string, type: string) {
-        if (!msgId || !fromJid || baseNumber(fromJid) !== this.targetBase) return;
+        if (!msgId || !fromJid) return;
+        if (baseNumber(fromJid) !== this.targetBase && !this.probes.has(msgId)) return;
         const record = this.probes.get(msgId);
         if (!record) {
             const nowMono = performance.now();

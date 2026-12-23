@@ -320,7 +320,7 @@ export class RttClassifier {
     return this.baselineCache;
   }
   private confidence(at: number, base: Baseline | null): number {
-    if (!this.samples.length || !base) return this.state === 'OFFLINE' ? Math.min(95, 60 + 12 * Math.min(this.offlineMisses, 3)) : 0;
+    if (!this.samples.length || !base) return this.state === 'OFFLINE' ? Math.min(35, 15 + 5 * Math.min(this.offlineMisses, 4)) : 0;
     if (this.state === 'OFFLINE') return Math.min(95, 60 + 12 * Math.min(this.offlineMisses, 3));
     if (this.samples.length < this.minSamples || this.state === 'Calibrating...') {
       return Math.round(clamp(45 * (this.samples.length / this.minSamples), 0, 45));
