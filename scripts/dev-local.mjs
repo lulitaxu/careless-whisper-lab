@@ -1,0 +1,12 @@
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+const token = process.env.TRACKER_AUTH_TOKEN || randomBytes(32).toString('hex');
+const env = { ...process.env, TRACKER_AUTH_TOKEN: token, BROWSER: 'none' };
+const server = spawn('npx', ['tsx', 'src/server.ts'], { stdio: 'inherit', env });
+const client = spawn('npm', ['start'], { cwd: 'client', stdio: 'inherit', env });
+const url = `http://localhost:3000/?token=${token}`;
+console.log(`\nOpen: ${url}\n`);
+setTimeout(() => spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { stdio: 'ignore', detached: true }).unref(), 4000);
+const stop = () => { server.kill('SIGTERM'); client.kill('SIGTERM'); process.exit(0); };
+process.on('SIGINT', stop);
+process.on('SIGTERM', stop);

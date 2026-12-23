@@ -8,6 +8,14 @@ const TOKEN_KEY = 'trackerToken';
 
 function readStoredToken(): string {
     try {
+        const url = new URL(window.location.href);
+        const urlToken = url.searchParams.get('token');
+        if (urlToken) {
+            sessionStorage.setItem(TOKEN_KEY, urlToken);
+            url.searchParams.delete('token');
+            window.history.replaceState({}, '', url.toString());
+            return urlToken;
+        }
         const sessionToken = sessionStorage.getItem(TOKEN_KEY);
         if (sessionToken) {
             localStorage.removeItem(TOKEN_KEY);

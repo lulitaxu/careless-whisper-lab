@@ -37,7 +37,8 @@
     "test:integration": "npx tsx --test test/server.test.ts",
     "test:coverage": "npx tsx --test --experimental-test-coverage test/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "typecheck:test": "tsc --noEmit --strict --target ES2022 --module NodeNext --moduleResolution NodeNext --esModuleInterop --skipLibCheck test/*.test.ts"
+    "typecheck:test": "tsc --noEmit --strict --target ES2022 --module NodeNext --moduleResolution NodeNext --esModuleInterop --skipLibCheck test/*.test.ts",
+    "dev:local": "node scripts/dev-local.mjs"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^7.0.0-rc.9",
