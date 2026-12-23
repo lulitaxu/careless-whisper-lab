@@ -1,5 +1,6 @@
 import WebSocket from 'ws';
 import { RttClassifier } from './stats.js';
+import { NetworkChangeDetector } from './network.js';
 import { maskId } from './privacy.js';
 
 export type ProbeMethod = 'reaction' | 'message';
@@ -18,6 +19,7 @@ interface DeviceMetrics {
     lastRtt: number;
     lastUpdate: number;
     classifier: RttClassifier;
+    network: NetworkChangeDetector;
     confidence: number;
 }
 
@@ -347,6 +349,7 @@ export class SignalTracker {
                 lastRtt: rtt,
                 lastUpdate: Date.now(),
                 classifier: new RttClassifier(),
+                network: new NetworkChangeDetector(),
                 confidence: 0
             };
             this.deviceMetrics.set(identifier, metrics);
@@ -368,6 +371,7 @@ export class SignalTracker {
     private addMeasurementForDevice(identifier: string, rtt: number) {
         const metrics = this.metricsFor(identifier, 'Calibrating...', rtt);
         const result = metrics.classifier.add(rtt, Date.now());
+        metrics.network.add(rtt, Date.now());
         metrics.state = result.state;
         metrics.confidence = result.confidence;
         metrics.lastRtt = rtt;
@@ -397,6 +401,7 @@ export class SignalTracker {
                 smoothedRtt: snap.smoothedRtt,
                 rejectedOutliers: snap.rejectedOutliers,
                 pendingState: snap.pendingState,
+                network: metrics.network.snapshot(),
                 avg: snap.smoothedRtt || (metrics.recentRtts.length
                     ? metrics.recentRtts.reduce((a, b) => a + b, 0) / metrics.recentRtts.length
                     : 0)

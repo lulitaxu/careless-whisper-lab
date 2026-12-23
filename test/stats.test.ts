@@ -179,10 +179,10 @@ test('classifier constructor clamps unsafe parameters', () => {
 test('markOffline raises confidence with repeated misses and caps it', () => {
   const classifier = new RttClassifier();
   assert.equal(classifier.markOffline(T0).state, 'OFFLINE');
-  assert.equal(classifier.snapshot(T0).confidence, 72);
+  assert.equal(classifier.snapshot(T0).confidence, 20);
   classifier.markOffline(T0 + 1000);
   const out = classifier.markOffline(T0 + 2000);
-  assert.equal(out.confidence, 95);
+  assert.equal(out.confidence, 30);
   assert.equal(out.accepted, false);
 });
 

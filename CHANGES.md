@@ -168,3 +168,18 @@ npm start
 4. Consider encrypting the measurement store at rest.
 5. Record probe method and network type in each measurement, so exports can
    be compared fairly across sessions.
+
+## Activity timeline, alerts, network change
+
+- **24h activity timeline.** Each contact card shows a colored last-24-hours
+  bar: Online green, Standby amber, Offline red, Calibrating/Uncertain grey,
+  with legend totals and segment times. It is built from samples received in
+  this browser session, so a reload starts a fresh timeline.
+- **State change alerts.** Optional browser notification and sound toggles in
+  the dashboard, stored on this device only. Alerts fire on estimated state
+  changes outside Calibrating, at most once per contact per 30 seconds.
+- **Network change guess.** A per-device detector compares recent median RTT
+  against the earlier baseline. A sustained shift of about 1.8x or more is
+  shown as a possible network change (for example WiFi to mobile data) with a
+  confidence score. It is a timing guess only: congestion, VPN, or battery
+  saver can look identical.

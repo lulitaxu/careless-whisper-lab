@@ -2,6 +2,7 @@ import '@whiskeysockets/baileys';
 import { WASocket, proto } from '@whiskeysockets/baileys';
 import { pino } from 'pino';
 import { RttClassifier } from './stats.js';
+import { NetworkChangeDetector } from './network.js';
 import { maskId } from './privacy.js';
 
 const logger = pino({
@@ -71,6 +72,7 @@ interface DeviceMetrics {
     lastRtt: number;
     lastUpdate: number;
     classifier: RttClassifier;
+    network: NetworkChangeDetector;
     confidence: number;
 }
 
@@ -392,6 +394,7 @@ export class WhatsAppTracker {
                 lastRtt: rtt,
                 lastUpdate: Date.now(),
                 classifier: new RttClassifier(),
+                network: new NetworkChangeDetector(),
                 confidence: 0
             };
             this.deviceMetrics.set(key, metrics);
@@ -413,6 +416,7 @@ export class WhatsAppTracker {
     private addMeasurementForDevice(jid: string, rtt: number) {
         const metrics = this.metricsFor(jid, 'Calibrating...', rtt);
         const result = metrics.classifier.add(rtt, Date.now());
+        metrics.network.add(rtt, Date.now());
         metrics.state = result.state;
         metrics.confidence = result.confidence;
         metrics.lastRtt = rtt;
@@ -442,6 +446,7 @@ export class WhatsAppTracker {
                 smoothedRtt: snap.smoothedRtt,
                 rejectedOutliers: snap.rejectedOutliers,
                 pendingState: snap.pendingState,
+                network: metrics.network.snapshot(),
                 avg: snap.smoothedRtt || (metrics.recentRtts.length
                     ? metrics.recentRtts.reduce((a: number, b: number) => a + b, 0) / metrics.recentRtts.length
                     : 0)

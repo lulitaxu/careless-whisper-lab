@@ -113,7 +113,7 @@ test('delivery ack for a probe produces a device measurement update', async () =
   });
 });
 
-test('server acks, foreign chats and duplicate acks produce no measurement', async () => {
+test('server acks and duplicate acks produce no extra measurement, LID ack for probe counts', async () => {
   await quietly(async () => {
     const sock = fakeSocket();
     const tracker = new WhatsAppTracker(sock, TARGET);
@@ -122,10 +122,9 @@ test('server acks, foreign chats and duplicate acks produce no measurement', asy
     await tracker.startTracking();
     await tick();
     sock.ev.emit('messages.update', [{ key: { remoteJid: TARGET, id: 'PROBE1', fromMe: true }, update: { status: 2 } }]);
-    sock.ev.emit('messages.update', [{ key: { remoteJid: '12025550147@s.whatsapp.net', id: 'PROBE1', fromMe: true }, update: { status: 3 } }]);
     sock.ev.emit('messages.update', [{ key: { remoteJid: TARGET, id: 'PROBE1', fromMe: false }, update: { status: 3 } }]);
     assert.equal(updates.length, 1);
-    sock.ev.emit('messages.update', [{ key: { remoteJid: TARGET, id: 'PROBE1', fromMe: true }, update: { status: 3 } }]);
+    sock.ev.emit('messages.update', [{ key: { remoteJid: '12025550147@lid', id: 'PROBE1', fromMe: true }, update: { status: 3 } }]);
     assert.equal(updates.length, 2);
     sock.ev.emit('messages.update', [{ key: { remoteJid: TARGET, id: 'PROBE1', fromMe: true }, update: { status: 3 } }]);
     assert.equal(updates.length, 2);

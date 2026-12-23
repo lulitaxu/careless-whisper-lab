@@ -3,6 +3,7 @@ import { Eye, EyeOff, Plus, Trash2, Zap, MessageCircle, Settings, X } from 'luci
 import { socket, Platform, ConnectionState } from '../App';
 import { ContactCard } from './ContactCard';
 import { Login } from './Login';
+import { AlertSettings, loadAlertSettings, saveAlertSettings, requestNotificationPermission, notifyStateChange } from '../alerts';
 
 type ProbeMethod = 'delete' | 'reaction';
 type ConsentBasis = 'own' | 'explicit';
@@ -43,7 +44,7 @@ interface ContactInfo {
     platform: Platform;
 }
 
-const MAX_DATA_POINTS = 300;
+const MAX_DATA_POINTS = 20000;
 const ADD_TIMEOUT_MS = 15000;
 
 function isFiniteNumber(value: unknown): value is number {
@@ -63,6 +64,11 @@ export function Dashboard({ connectionState, isConnected }: DashboardProps) {
     const [consent, setConsent] = useState(false);
     const [consentBasis, setConsentBasis] = useState<ConsentBasis>('own');
     const [isAdding, setIsAdding] = useState(false);
+    const [alertSettings, setAlertSettings] = useState<AlertSettings>(loadAlertSettings);
+    const previousStates = useRef<Map<string, string>>(new Map());
+    const lastAlertAt = useRef<Map<string, number>>(new Map());
+    const alertSettingsRef = useRef(alertSettings);
+    alertSettingsRef.current = alertSettings;
     const addTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const cleanNumber = inputNumber.replace(/\D/g, '');
@@ -116,6 +122,18 @@ export function Dashboard({ connectionState, isConnected }: DashboardProps) {
                     updatedContact.devices = data.devices;
                 }
 
+                const summaryState = Array.isArray(data.devices) && data.devices.length
+                    ? (data.devices.find((d: DeviceInfo) => d.state.includes('Online'))?.state || data.devices[0].state)
+                    : null;
+                if (summaryState && !summaryState.includes('Calibrating')) {
+                    const previousState = previousStates.current.get(jid);
+                    const nowMs = Date.now();
+                    if (previousState && previousState !== summaryState && nowMs - (lastAlertAt.current.get(jid) || 0) > 30000) {
+                        lastAlertAt.current.set(jid, nowMs);
+                        notifyStateChange(contact.contactName, previousState, summaryState, alertSettingsRef.current);
+                    }
+                    previousStates.current.set(jid, summaryState);
+                }
                 const firstDevice = Array.isArray(data.devices) ? data.devices[0] : undefined;
                 if (firstDevice && isFiniteNumber(data.median) && isFiniteNumber(firstDevice.rtt) && isFiniteNumber(firstDevice.avg)) {
                     const newDataPoint: TrackerData = {
@@ -307,6 +325,18 @@ export function Dashboard({ connectionState, isConnected }: DashboardProps) {
                     example while screen sharing. It does not change what the test sends.
                 </p>
 
+                <div className="mb-4 flex flex-wrap items-center gap-4 rounded-lg border border-gray-200 bg-gray-50 p-3 text-sm text-gray-800">
+                    <span className="font-medium">State change alerts</span>
+                    <label className="flex items-center gap-2">
+                        <input type="checkbox" checked={alertSettings.enabled} onChange={async (event) => { const next = { ...alertSettings, enabled: event.target.checked }; setAlertSettings(next); saveAlertSettings(next); if (next.enabled) await requestNotificationPermission(); }} />
+                        Browser notification
+                    </label>
+                    <label className="flex items-center gap-2">
+                        <input type="checkbox" checked={alertSettings.sound} disabled={!alertSettings.enabled} onChange={(event) => { const next = { ...alertSettings, sound: event.target.checked }; setAlertSettings(next); saveAlertSettings(next); }} />
+                        Sound
+                    </label>
+                    <span className="text-xs text-gray-600">Alerts stay on this device, max one per contact per 30 seconds.</span>
+                </div>
                 <form onSubmit={handleAdd} noValidate>
                     <div className="flex flex-wrap items-end gap-4">
                         <fieldset>

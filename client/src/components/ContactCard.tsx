@@ -2,6 +2,7 @@ import React from 'react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { Square, Activity, Wifi, Smartphone, Monitor, MessageCircle, AlertTriangle } from 'lucide-react';
 import clsx from 'clsx';
+import { ActivityTimeline } from './ActivityTimeline';
 
 type Platform = 'whatsapp' | 'signal';
 
@@ -22,6 +23,7 @@ interface DeviceInfo {
     confidence?: number;
     samples?: number;
     median?: number;
+    network?: { suspected: boolean; confidence: number; baselineMedian: number; recentMedian: number; ratio: number; direction: string | null; samples: number; label: string };
 }
 
 interface ContactCardProps {
@@ -251,7 +253,7 @@ export function ContactCard({
                                     className="h-64"
                                 >
                                     <ResponsiveContainer width="100%" height="100%">
-                                        <LineChart data={data}>
+                                        <LineChart data={data.slice(-300)}>
                                             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f0f0f0" />
                                             <XAxis dataKey="timestamp" hide />
                                             <YAxis domain={['auto', 'auto']} unit=" ms" width={72} />
@@ -267,6 +269,16 @@ export function ContactCard({
                                 </div>
                             )}
                         </div>
+                        <ActivityTimeline data={data} />
+                        {summaryDevice?.network && (
+                            <div className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm" role="status">
+                                <div className="mb-1 flex items-center gap-1 text-sm font-medium text-gray-700"><Wifi aria-hidden="true" size={16} /> Network change check</div>
+                                <p className="text-sm text-gray-800">{summaryDevice.network.label}</p>
+                                <p className="mt-1 text-xs text-gray-600">
+                                    {summaryDevice.network.confidence}% confidence, baseline {formatMs(summaryDevice.network.baselineMedian)}, recent {formatMs(summaryDevice.network.recentMedian)}, ratio {summaryDevice.network.ratio.toFixed(2)}x. A guess from timing only, congestion or VPN can look the same.
+                                </p>
+                            </div>
+                        )}
                     </div>
                 </div>
             </div>
