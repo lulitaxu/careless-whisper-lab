@@ -250,7 +250,7 @@ async function connectToWhatsApp(): Promise<void> {
     sock.ev.on('messages.update', (updates: any) => {
       if (!Array.isArray(updates)) return;
       for (const update of updates.slice(0, 100)) {
-        console.log(`[MSG UPDATE] Target: ${maskId(update?.key?.remoteJid)}, Status: ${typeof update?.update?.status === 'number' ? update.update.status : 'unknown'}, FromMe: ${update?.key?.fromMe === true}`);
+        console.log(`[MSG UPDATE] Target: ${maskId(update?.key?.remoteJid)}, Status: ${typeof update?.update?.status === 'number' ? update.update.status : 'unknown'}, FromMe: ${update?.key?.fromMe === true}, Keys: ${Object.keys(update?.update || {}).join(',')}`);
       }
     });
   } catch (error) {
